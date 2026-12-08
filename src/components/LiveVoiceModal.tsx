@@ -57,7 +57,15 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
   const fallbackLevelRef = useRef<number>(0);
   const activeTtsSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const micStreamPromiseRef = useRef<Promise<MediaStream> | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const muteGainRef = useRef<GainNode | null>(null);
+  const pcmWatchdogRef = useRef<number | null>(null);
+  const nativeReplyWatchdogRef = useRef<number | null>(null);
+  const pcmFramesSentRef = useRef<number>(0);
+  const nativeSpeechActiveRef = useRef<boolean>(false);
+  const nativeSpeechStartAtRef = useRef<number>(0);
+  const nativeSilenceSinceRef = useRef<number | null>(null);
   const scheduledSourcesRef = useRef<AudioBufferSourceNode[]>([]);
   const nextStartTimeRef = useRef(0);
   const currentTtsAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -111,11 +119,31 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
   }, [transcripts, interimSpoken]);
 
   const releaseRawMicStream = () => {
+    if (pcmWatchdogRef.current !== null) {
+      window.clearTimeout(pcmWatchdogRef.current);
+      pcmWatchdogRef.current = null;
+    }
+    if (nativeReplyWatchdogRef.current !== null) {
+      window.clearTimeout(nativeReplyWatchdogRef.current);
+      nativeReplyWatchdogRef.current = null;
+    }
+    pcmFramesSentRef.current = 0;
+    nativeSpeechActiveRef.current = false;
+    nativeSilenceSinceRef.current = null;
+    micStreamPromiseRef.current = null;
+
     if (processorRef.current) {
       try {
+        processorRef.current.onaudioprocess = null;
         processorRef.current.disconnect();
       } catch (_) {}
       processorRef.current = null;
+    }
+    if (muteGainRef.current) {
+      try {
+        muteGainRef.current.disconnect();
+      } catch (_) {}
+      muteGainRef.current = null;
     }
     if (inputAnalyserRef.current) {
       try {
@@ -999,6 +1027,23 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
     }
   };
 
+  // Linearly resample any browser hardware sample rate (e.g. 48kHz / 44.1kHz) to exact 16,000Hz for Live API
+  const downsampleTo16kHz = (input: Float32Array, sourceRate: number): Float32Array => {
+    if (!sourceRate || sourceRate === 16000) return input;
+    const ratio = sourceRate / 16000;
+    const newLength = Math.max(1, Math.round(input.length / ratio));
+    const result = new Float32Array(newLength);
+    for (let i = 0; i < newLength; i++) {
+      const pos = i * ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const s0 = input[Math.min(idx, input.length - 1)];
+      const s1 = input[Math.min(idx + 1, input.length - 1)];
+      result[i] = s0 + (s1 - s0) * frac;
+    }
+    return result;
+  };
+
   // Convert Float32Array PCM to 16-bit PCM ArrayBuffer (Little Endian)
   const floatTo16BitPCM = (input: Float32Array): ArrayBuffer => {
     const output = new DataView(new ArrayBuffer(input.length * 2));
@@ -1085,60 +1130,74 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
     receivedNativeAudioInTurnRef.current = true;
     if (isMutedRef.current || !outputAudioCtxRef.current) return;
     const ctx = outputAudioCtxRef.current;
+
+    const scheduleBuffer = () => {
+      if (isMutedRef.current || !isModalOpenRef.current || outputAudioCtxRef.current !== ctx) return;
+      try {
+        const binary = atob(base64Data);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        const dataView = new DataView(bytes.buffer);
+        const numSamples = Math.floor(bytes.length / 2);
+        if (numSamples <= 0) return;
+        const float32Data = new Float32Array(numSamples);
+
+        for (let i = 0; i < numSamples; i++) {
+          const int16 = dataView.getInt16(i * 2, true);
+          float32Data[i] = int16 < 0 ? int16 / 32768 : int16 / 32767;
+        }
+
+        const audioBuffer = ctx.createBuffer(1, numSamples, 24000);
+        audioBuffer.copyToChannel(float32Data, 0);
+
+        const source = ctx.createBufferSource();
+        source.buffer = audioBuffer;
+        if (outputAnalyserRef.current) {
+          source.connect(outputAnalyserRef.current);
+        } else {
+          source.connect(ctx.destination);
+        }
+
+        const currentTime = ctx.currentTime;
+        if (nextStartTimeRef.current < currentTime) {
+          nextStartTimeRef.current = currentTime + 0.015;
+        }
+
+        source.start(nextStartTimeRef.current);
+        nextStartTimeRef.current += audioBuffer.duration;
+        scheduledSourcesRef.current.push(source);
+
+        isTalkingRef.current = true;
+        setIsTalking(true);
+        setStatusMessage('Vayonex is speaking — click Interrupt anytime.');
+
+        source.onended = () => {
+          const idx = scheduledSourcesRef.current.indexOf(source);
+          if (idx > -1) {
+            scheduledSourcesRef.current.splice(idx, 1);
+          }
+          if (scheduledSourcesRef.current.length === 0) {
+            isTalkingRef.current = false;
+            setIsTalking(false);
+            if (isModalOpenRef.current && !isThinkingRef.current) {
+              setStatusMessage('Listening — speak your next question.');
+            }
+          }
+        };
+      } catch (err) {
+        console.error('Failed to decode/play audio chunk:', err);
+      }
+    };
+
     if (ctx.state === 'suspended') {
-      ctx.resume().catch(console.warn);
-    }
-
-    try {
-      const binary = atob(base64Data);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-      const dataView = new DataView(bytes.buffer);
-      const numSamples = bytes.length / 2;
-      const float32Data = new Float32Array(numSamples);
-
-      for (let i = 0; i < numSamples; i++) {
-        const int16 = dataView.getInt16(i * 2, true);
-        float32Data[i] = int16 < 0 ? int16 / 32768 : int16 / 32767;
-      }
-
-      const audioBuffer = ctx.createBuffer(1, numSamples, 24000);
-      audioBuffer.copyToChannel(float32Data, 0);
-
-      const source = ctx.createBufferSource();
-      source.buffer = audioBuffer;
-      if (outputAnalyserRef.current) {
-        source.connect(outputAnalyserRef.current);
-      } else {
-        source.connect(ctx.destination);
-      }
-
-      const currentTime = ctx.currentTime;
-      if (nextStartTimeRef.current < currentTime) {
-        nextStartTimeRef.current = currentTime + 0.015;
-      }
-
-      source.start(nextStartTimeRef.current);
-      nextStartTimeRef.current += audioBuffer.duration;
-      scheduledSourcesRef.current.push(source);
-
-      isTalkingRef.current = true;
-      setIsTalking(true);
-
-      source.onended = () => {
-        const idx = scheduledSourcesRef.current.indexOf(source);
-        if (idx > -1) {
-          scheduledSourcesRef.current.splice(idx, 1);
-        }
-        if (scheduledSourcesRef.current.length === 0) {
-          isTalkingRef.current = false;
-          setIsTalking(false);
-        }
-      };
-    } catch (err) {
-      console.error('Failed to decode/play audio chunk:', err);
+      ctx
+        .resume()
+        .then(() => scheduleBuffer())
+        .catch(() => scheduleBuffer());
+    } else {
+      scheduleBuffer();
     }
   };
 
@@ -1202,18 +1261,19 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
       outAnalyser.connect(outputCtx.destination);
       outputAnalyserRef.current = outAnalyser;
 
-      setStatusMessage('Activating voice command...');
+      setStatusMessage('Connecting Live Voice Assistant...');
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${proto}//${window.location.host}/live?lang=${encodeURIComponent(liveLang)}&mode=voice`;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
-      // Activate hands-free voice listening immediately on entering Live Voice tab (zero tap needed)
-      startActiveVoiceInput();
-
-      const startNativePcmCapture = async () => {
-        try {
-          const stream = await navigator.mediaDevices.getUserMedia({
+      // Warm up microphone stream ONCE immediately (no SpeechRecognition contention while connecting)
+      const acquireMicStreamOnce = async (): Promise<MediaStream> => {
+        if (mediaStreamRef.current && mediaStreamRef.current.active) {
+          return mediaStreamRef.current;
+        }
+        if (!micStreamPromiseRef.current) {
+          micStreamPromiseRef.current = navigator.mediaDevices.getUserMedia({
             audio: {
               echoCancellation: true,
               noiseSuppression: true,
@@ -1221,13 +1281,38 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
               channelCount: 1,
             },
           });
+        }
+        const stream = await micStreamPromiseRef.current;
+        micStreamPromiseRef.current = null;
+        if (!isModalOpenRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          throw new Error('Session closed');
+        }
+        mediaStreamRef.current = stream;
+        return stream;
+      };
+
+      // Begin acquiring mic permission right away in parallel with the WS handshake
+      if (typeof navigator.mediaDevices?.getUserMedia === 'function') {
+        acquireMicStreamOnce().catch(() => {
+          micStreamPromiseRef.current = null;
+        });
+      }
+
+      const startNativePcmCapture = async () => {
+        try {
+          const stream = await acquireMicStreamOnce();
           if (!isModalOpenRef.current || liveEngineRef.current !== 'native-live') {
-            stream.getTracks().forEach((t) => t.stop());
             return;
           }
-          mediaStreamRef.current = stream;
 
-          const inputCtx = new AudioCtx({ sampleRate: 16000 });
+          // Safely create input AudioContext (many browsers/Bluetooth devices run at 48kHz/44.1kHz — we resample accurately to 16kHz)
+          let inputCtx: AudioContext;
+          try {
+            inputCtx = new AudioCtx({ sampleRate: 16000 });
+          } catch {
+            inputCtx = new AudioCtx();
+          }
           inputAudioCtxRef.current = inputCtx;
           if (inputCtx.state === 'suspended') {
             await inputCtx.resume().catch(() => {});
@@ -1239,42 +1324,138 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
           inAnalyser.smoothingTimeConstant = 0.82;
           inputAnalyserRef.current = inAnalyser;
 
-          const processor = inputCtx.createScriptProcessor(2048, 1, 1);
+          // Larger buffer for 48kHz devices keeps frame duration ~85-128ms
+          const bufSize = inputCtx.sampleRate > 24000 ? 4096 : 2048;
+          const processor = inputCtx.createScriptProcessor(bufSize, 1, 1);
           processorRef.current = processor;
+
+          // Route through a 0-gain node so onaudioprocess runs cleanly with ZERO speaker loopback
+          const muteGain = inputCtx.createGain();
+          muteGain.gain.value = 0;
+          muteGainRef.current = muteGain;
 
           source.connect(inAnalyser);
           inAnalyser.connect(processor);
-          processor.connect(inputCtx.destination);
+          processor.connect(muteGain);
+          muteGain.connect(inputCtx.destination);
+
+          pcmFramesSentRef.current = 0;
+          nativeSpeechActiveRef.current = false;
+          nativeSilenceSinceRef.current = null;
           setIsListening(true);
 
+          // Health watchdog: if browser suspends ScriptProcessor (0 frames in 2.6s), switch smoothly to Fast Relay!
+          if (pcmWatchdogRef.current !== null) {
+            window.clearTimeout(pcmWatchdogRef.current);
+          }
+          pcmWatchdogRef.current = window.setTimeout(() => {
+            pcmWatchdogRef.current = null;
+            if (
+              isModalOpenRef.current &&
+              liveEngineRef.current === 'native-live' &&
+              pcmFramesSentRef.current === 0 &&
+              ws.readyState === WebSocket.OPEN
+            ) {
+              console.warn('[Live Neural] PCM capture stalled — switching seamlessly to Fast Relay.');
+              releaseRawMicStream();
+              ws.send(JSON.stringify({ forceRelay: true }));
+            }
+          }, 2600);
+
           let prevSpeaking = false;
+          const hardwareRate = inputCtx.sampleRate || 16000;
+
           processor.onaudioprocess = (e) => {
             if (ws.readyState !== WebSocket.OPEN || liveEngineRef.current !== 'native-live') return;
+            pcmFramesSentRef.current++;
 
-            const inputData = e.inputBuffer.getChannelData(0);
-            let sum = 0;
-            for (let i = 0; i < inputData.length; i += 4) {
-              sum += Math.abs(inputData[i]);
+            const rawInput = e.inputBuffer.getChannelData(0);
+            let sumSq = 0;
+            for (let i = 0; i < rawInput.length; i += 2) {
+              const s = rawInput[i];
+              sumSq += s * s;
             }
-            const avg = sum / (inputData.length / 4);
-            const level = Math.min(100, Math.round(avg * 500));
-            const speaking = avg > 0.015;
+            const rms = Math.sqrt(sumSq / (rawInput.length / 2));
+            const level = Math.min(100, Math.round(rms * 460));
+
+            // Echo protection: while Vayonex is speaking out of speakers, suppress speaker bleed into mic
+            // unless user speaks loudly (intentional barge-in)
+            if (isTalkingRef.current && rms < 0.095) {
+              fallbackLevelRef.current = 0;
+              if (prevSpeaking) {
+                prevSpeaking = false;
+                setIsUserSpeaking(false);
+              }
+              return;
+            }
+
+            const speaking = rms > 0.015;
             fallbackLevelRef.current = level;
+            const now = Date.now();
+
             if (speaking) {
               lastQuestionSentAtRef.current = performance.now();
+              if (!nativeSpeechActiveRef.current) {
+                nativeSpeechActiveRef.current = true;
+                nativeSpeechStartAtRef.current = now;
+              }
+              nativeSilenceSinceRef.current = null;
+            } else if (nativeSpeechActiveRef.current) {
+              if (nativeSilenceSinceRef.current === null) {
+                nativeSilenceSinceRef.current = now;
+              }
+              const silenceMs = now - nativeSilenceSinceRef.current;
+              const speechDurationMs = nativeSilenceSinceRef.current - nativeSpeechStartAtRef.current;
+
+              // Once user finishes speaking (700ms quiet), explicitly notify Live API so it replies immediately even in noisy rooms!
+              if (silenceMs >= 700 && speechDurationMs >= 180) {
+                nativeSpeechActiveRef.current = false;
+                nativeSilenceSinceRef.current = null;
+                isThinkingRef.current = true;
+                setIsThinking(true);
+                setStatusMessage('Vayonex is answering...');
+                try {
+                  ws.send(JSON.stringify({ audioStreamEnd: true }));
+                } catch {}
+                if (nativeReplyWatchdogRef.current !== null) {
+                  window.clearTimeout(nativeReplyWatchdogRef.current);
+                }
+                nativeReplyWatchdogRef.current = window.setTimeout(() => {
+                  nativeReplyWatchdogRef.current = null;
+                  if (isModalOpenRef.current && isThinkingRef.current && !isTalkingRef.current) {
+                    isThinkingRef.current = false;
+                    setIsThinking(false);
+                    setStatusMessage('Listening — speak clearly or ask again.');
+                  }
+                }, 5500);
+              }
             }
+
             if (speaking !== prevSpeaking) {
               prevSpeaking = speaking;
               setIsUserSpeaking(speaking);
             }
 
-            const pcmBuffer = floatTo16BitPCM(inputData);
+            // Resample cleanly from hardwareRate (e.g. 48kHz / 44.1kHz) -> exact 16,000Hz PCM
+            const resampled16k = downsampleTo16kHz(rawInput, hardwareRate);
+
+            // Gentle noise floor gate when quiet so server VAD always gets crisp silence between turns
+            let frameToSend = resampled16k;
+            if (!speaking && rms < 0.007) {
+              frameToSend = new Float32Array(resampled16k.length);
+            }
+
+            const pcmBuffer = floatTo16BitPCM(frameToSend);
             const base64 = arrayBufferToBase64(pcmBuffer);
             ws.send(JSON.stringify({ audio: base64 }));
           };
         } catch {
           setIsListening(false);
-          setStatusMessage('Microphone unavailable — allow mic access or type below for spoken replies.');
+          if (ws.readyState === WebSocket.OPEN && liveEngineRef.current === 'native-live') {
+            ws.send(JSON.stringify({ forceRelay: true }));
+          } else {
+            setStatusMessage('Microphone unavailable — allow mic access or type below for spoken replies.');
+          }
         }
       };
 
@@ -1294,7 +1475,6 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
             const queued = queuedSpokenRef.current;
             if (liveEngineRef.current === 'native-live') {
               stopActiveVoiceInput();
-              releaseRawMicStream();
               void startNativePcmCapture();
               if (queued) {
                 commitSpokenTurn(queued);
@@ -1316,6 +1496,10 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
           }
 
           if (msg.audio) {
+            if (nativeReplyWatchdogRef.current !== null) {
+              window.clearTimeout(nativeReplyWatchdogRef.current);
+              nativeReplyWatchdogRef.current = null;
+            }
             isThinkingRef.current = false;
             setIsThinking(false);
             if (lastQuestionSentAtRef.current !== null) {
@@ -1488,10 +1672,23 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
     };
   }, [isOpen, liveLang]);
 
+  const unlockAudioContexts = () => {
+    if (inputAudioCtxRef.current?.state === 'suspended') {
+      inputAudioCtxRef.current.resume().catch(() => {});
+    }
+    if (outputAudioCtxRef.current?.state === 'suspended') {
+      outputAudioCtxRef.current.resume().catch(() => {});
+    }
+  };
+
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/92">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/92"
+      onPointerDown={unlockAudioContexts}
+      onKeyDown={unlockAudioContexts}
+    >
       <div className="relative w-full max-w-3xl max-h-[92vh] bg-slate-950 border-2 border-cyan-500/50 rounded-2xl p-5 shadow-2xl shadow-cyan-500/20 text-slate-100 flex flex-col overflow-hidden">
         {/* Holographic background glow */}
         <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_20%,rgba(6,182,212,0.16),transparent_60%)] pointer-events-none" />

@@ -238,15 +238,17 @@ export default function App() {
     const isSearchIntent = true;
 
     try {
-      const res = await fetch('/api/gemini/grounded-chat', {
+      const historyPayload = messages.slice(-6).map((m) => ({
+        role: m.sender === 'user' ? 'user' : 'model',
+        text: m.text,
+      }));
+
+      let res = await fetch('/api/gemini/grounded-chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: userPrompt,
-          history: messages.slice(-6).map((m) => ({
-            role: m.sender === 'user' ? 'user' : 'model',
-            text: m.text,
-          })),
+          history: historyPayload,
           mode: 'search',
           enableGoogleSearch: true,
           searchCategory: isTrendingSongQuery
@@ -259,11 +261,34 @@ export default function App() {
         }),
       });
 
-      if (!res.ok) {
-        throw new Error('Neural core communication failed');
+      let data: any = await res.json().catch(() => ({}));
+
+      if (!res.ok || !data?.text) {
+        const backupRes = await fetch('/api/gemini/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: userPrompt,
+            history: historyPayload,
+          }),
+        });
+        const backupData: any = await backupRes.json().catch(() => ({}));
+        if (backupRes.ok && backupData?.text) {
+          res = backupRes;
+          data = {
+            text: backupData.text,
+            functionCalls: backupData.functionCalls || [],
+            sources: [],
+            searchQueries: [],
+            groundingType: 'none',
+          };
+        }
       }
 
-      const data = await res.json();
+      if (!res.ok || !data?.text) {
+        throw new Error(data?.error || 'Neural core communication failed');
+      }
+
       const rawText = data.text || 'At your command, Sir.';
       let jarvisReplyText = formatAsConversationalSpeech(rawText);
       let executedAction = '';
@@ -544,7 +569,7 @@ export default function App() {
     { id: 'smarthome', label: 'Smart Home & Lab', icon: Home, badge: `${smartHomeState.lights.filter((l) => l.isOn).length} On` },
     { id: 'calendar', label: 'Calendar', icon: Calendar },
     { id: 'mail', label: 'Mail Relay', icon: Mail },
-    { id: 'google', label: 'Web Search', icon: Search },
+    { id: 'google', label: 'Live Search & News', icon: Search, badge: 'Fact-Check' },
     { id: 'youtube', label: 'YouTube', icon: Youtube },
     { id: 'gemini', label: 'Neural Core', icon: Cpu, badge: 'AI Engine' },
     { id: 'chrome', label: 'Web Browser', icon: Globe },

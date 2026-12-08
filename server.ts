@@ -140,96 +140,139 @@ function recordGeminiFailure(scope: string, model: string, withSearch: boolean, 
     console.log(`[${scope}] ${model} experiencing 503 high demand; cooling down for 90s and failing over cleanly.`);
     return false;
   }
+  if (/timed?\s*out|timeout/i.test(raw)) {
+    modelQuotaCooldownUntil[model] = Date.now() + 45_000;
+    console.log(`[${scope}] ${model} timed out; cooling down for 45s and failing over cleanly.`);
+    return false;
+  }
   console.log(`[${scope}] Attempt ${model} (search=${withSearch}) skipped: ${extractCleanErrorMessage(err)}`);
   return false;
 }
 
-// Real upstream backup using gemini-4-live whenever standard text models return transient 503/429 errors
+// Real upstream backup using gemini-4-live whenever standard text models return transient 503/429/timeout errors
 async function streamViaLiveModelBackup(options: {
   systemInstruction: string;
   contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
   onDelta?: (delta: string) => void;
   timeoutMs?: number;
+  withSearch?: boolean;
+  onGrounding?: (gm: any) => void;
 }): Promise<string> {
-  const timeoutMs = options.timeoutMs ?? 12000;
-  return new Promise<string>((resolve) => {
-    let settled = false;
-    let session: any = null;
-    let setupDone = false;
-    let sent = false;
-    let acc = '';
+  const timeoutMs = options.timeoutMs ?? 18000;
+  // Ensure gemini-4-live answers directly instead of promising to look up tools it does not have attached
+  const cleanDirectInstruction = options.withSearch
+    ? options.systemInstruction.slice(0, 4000)
+    : `${options.systemInstruction.slice(0, 3800)}
 
-    const finish = (result: string) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (session) {
-        try {
-          session.close();
-        } catch (_) {}
-        session = null;
-      }
-      resolve(result.trim());
-    };
+DIRECT ANSWER OVERRIDE (MANDATORY):
+- Answer the user's question directly and completely right now using your knowledge.
+- NEVER say "let me look that up", "let me pull up verified sources", or "checking live sources" — give the actual answer immediately.`;
 
-    const timer = setTimeout(() => finish(acc), timeoutMs);
+  const runOnce = (enableSearch: boolean): Promise<string> =>
+    new Promise<string>((resolve) => {
+      let settled = false;
+      let session: any = null;
+      let setupDone = false;
+      let sent = false;
+      let acc = '';
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const turns = options.contents.slice(-8).map((t) => ({
-      role: t.role,
-      parts: [{ text: (t.parts || []).map((p) => p?.text || '').join('\n').slice(0, 4000) }],
-    }));
-
-    const sendOnce = () => {
-      if (settled || sent || !setupDone || !session) return;
-      sent = true;
-      try {
-        session.sendClientContent({ turns, turnComplete: true });
-      } catch {
-        finish(acc);
-      }
-    };
-
-    liveAi.live
-      .connect({
-        model: 'gemini-4-live',
-        config: {
-          responseModalities: [Modality.AUDIO],
-          outputAudioTranscription: {},
-          systemInstruction: options.systemInstruction.slice(0, 4500),
-        },
-        callbacks: {
-          onmessage: (message: LiveServerMessage) => {
-            if (settled) return;
-            if ((message as any).setupComplete) {
-              setupDone = true;
-              sendOnce();
-            }
-            const sc = message.serverContent as any;
-            const outText = sc?.outputTranscription?.text;
-            if (typeof outText === 'string' && outText.length > 0) {
-              acc += outText;
-              options.onDelta?.(outText);
-            }
-            if (sc?.turnComplete) {
-              finish(acc);
-            }
-          },
-          onerror: () => finish(acc),
-          onclose: () => finish(acc),
-        },
-      })
-      .then((liveSession) => {
-        if (settled) {
-          try {
-            liveSession.close();
-          } catch (_) {}
-          return;
+      const finish = (result: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
         }
-        session = liveSession;
-        sendOnce();
-      })
-      .catch(() => finish(acc));
-  });
+        if (session) {
+          try {
+            session.close();
+          } catch (_) {}
+          session = null;
+        }
+        resolve(result.trim());
+      };
+
+      const timer = setTimeout(() => finish(acc), timeoutMs);
+
+      const turns = options.contents.slice(-8).map((t) => ({
+        role: t.role,
+        parts: [{ text: (t.parts || []).map((p) => p?.text || '').join('\n').slice(0, 4000) }],
+      }));
+
+      const sendOnce = () => {
+        if (settled || sent || !setupDone || !session) return;
+        sent = true;
+        try {
+          session.sendClientContent({ turns, turnComplete: true });
+        } catch {
+          finish(acc);
+        }
+      };
+
+      const liveConfig: any = {
+        responseModalities: [Modality.AUDIO],
+        outputAudioTranscription: {},
+        systemInstruction: enableSearch ? options.systemInstruction.slice(0, 4000) : cleanDirectInstruction,
+      };
+      if (enableSearch) {
+        liveConfig.tools = [{ googleSearch: {} }];
+      }
+
+      liveAi.live
+        .connect({
+          model: 'gemini-4-live',
+          config: liveConfig,
+          callbacks: {
+            onmessage: (message: LiveServerMessage) => {
+              if (settled) return;
+              if ((message as any).setupComplete) {
+                setupDone = true;
+                sendOnce();
+              }
+              const sc = message.serverContent as any;
+              if (sc?.groundingMetadata) {
+                options.onGrounding?.(sc.groundingMetadata);
+              }
+              const outText = sc?.outputTranscription?.text;
+              if (typeof outText === 'string' && outText.length > 0) {
+                acc += outText;
+                options.onDelta?.(outText);
+                // If transcript stops advancing for 2.0s after receiving substantive text, finish cleanly
+                if (idleTimer) clearTimeout(idleTimer);
+                if (acc.trim().length >= 12) {
+                  idleTimer = setTimeout(() => finish(acc), 2000);
+                }
+              }
+              if (sc?.turnComplete) {
+                finish(acc);
+              }
+            },
+            onerror: () => finish(acc),
+            onclose: () => finish(acc),
+          },
+        })
+        .then((liveSession) => {
+          if (settled) {
+            try {
+              liveSession.close();
+            } catch (_) {}
+            return;
+          }
+          session = liveSession;
+          sendOnce();
+        })
+        .catch(() => finish(acc));
+    });
+
+  if (options.withSearch) {
+    const withSearchTry = await runOnce(true);
+    if (withSearchTry) return withSearchTry;
+  }
+  const firstTry = await runOnce(false);
+  if (firstTry) return firstTry;
+  return runOnce(false);
 }
 
 function toGroqMessages(
@@ -483,8 +526,8 @@ CONVERSATION STYLE:
   if (isModelAvailable('gemini-3.1-flash-lite')) {
     candidateConfigs.push({ model: 'gemini-3.1-flash-lite', withSearch: false, useThinking: false });
   }
-  // If every Gemini model is currently in cooldown, still allow one clean probe on flash-lite if no Groq key is configured
-  if (candidateConfigs.length === 0 && !process.env.GROQ_API_KEY?.trim()) {
+  // When both text models are in cooldown, skip straight to Groq / live-model backup without stalling
+  if (candidateConfigs.length === 0 && !process.env.GROQ_API_KEY?.trim() && !process.env.GEMINI_API_KEY?.trim()) {
     candidateConfigs.push({ model: 'gemini-3.1-flash-lite', withSearch: false, useThinking: false });
   }
 
@@ -523,7 +566,7 @@ CONVERSATION STYLE:
         };
       }
 
-      const firstTokenTimeoutMs = attempt.model === 'gemini-3.1-flash-lite' ? 25000 : 22000;
+      const firstTokenTimeoutMs = 6500;
       const streamResult = await withTimeout(
         ai.models.generateContentStream({
           model: attempt.model,
@@ -541,7 +584,7 @@ CONVERSATION STYLE:
 
       const iterator = streamResult[Symbol.asyncIterator]();
       while (!res.writableEnded && !clientClosed) {
-        const stepTimeoutMs = streamedChars === 0 ? firstTokenTimeoutMs : 25000;
+        const stepTimeoutMs = streamedChars === 0 ? firstTokenTimeoutMs : 15000;
         const { value: chunk, done } = await withTimeout(
           iterator.next(),
           stepTimeoutMs,
@@ -616,7 +659,7 @@ CONVERSATION STYLE:
     }
   }
 
-  // Real-time gemini-4-live streaming backup if text models hit transient 503 high demand
+  // Real-time gemini-4-live streaming backup if text models hit transient 503/429 limits
   if (!succeeded && !res.writableEnded && !clientClosed) {
     const liveBackupText = await streamViaLiveModelBackup({
       systemInstruction: chatSystemInstruction,
@@ -626,7 +669,7 @@ CONVERSATION STYLE:
           sendEvent({ type: 'chunk', text: delta });
         }
       },
-      timeoutMs: 14000,
+      timeoutMs: 20000,
     });
     if (liveBackupText && !res.writableEnded && !clientClosed) {
       sendEvent({
@@ -674,12 +717,14 @@ wss.on('connection', async (clientWs: WebSocket, req) => {
   console.log(`[Live Neural] Client connected to /live endpoint (lang=${liveLang}, mode=${liveMode})`);
 
   let session: any = null;
+  let setupCompleted = false;
   let engine: 'connecting' | 'native-live' | 'fast-relay' = 'connecting';
   let readySent = false;
   let clientClosed = false;
   let setupTimeout: ReturnType<typeof setTimeout> | null = null;
   let activeRelayAbort: AbortController | null = null;
   const pendingTexts: string[] = [];
+  const pendingAudio: string[] = [];
   const relayHistory: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
 
   const liveLangInstruction =
@@ -692,17 +737,17 @@ wss.on('connection', async (clientWs: WebSocket, req) => {
   * If the user speaks or writes in Hindi or Hinglish, reply in natural Hinglish or Hindi.
   * Always mirror the exact language the user uses.`;
 
-  const liveSystemPrompt = `You are Vayonex Live Neural, an ultra-fast, real-time AI assistant with live web research capabilities.
+  const liveSystemPrompt = `You are Vayonex Live Neural, an ultra-fast, real-time voice AI assistant.
 IDENTITY RULES:
 - Refer to yourself strictly as Vayonex. Never say the words "Google" or "Gemini" in any response.
 TEMPORAL CALIBRATION (MANDATORY):
 - Today's date is: ${new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}.
 - The current year is STRICTLY ${new Date().getFullYear()} (NOT 2024, NOT 2025). Current time is: ${new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}.
-FAST REAL-TIME RESPONSE PROTOCOL:
-- Respond IMMEDIATELY and directly with the exact verified answer first — zero filler, zero preamble.
-- Keep responses crisp, accurate, and conversational (1 to 3 clear sentences unless the user explicitly asks for a detailed explanation).
+FAST REAL-TIME VOICE RESPONSE PROTOCOL:
+- ALWAYS reply out loud immediately as soon as the user finishes speaking — never stay silent.
+- Respond directly with the exact answer first — zero filler, zero preamble, and never say "let me check".
+- Keep responses crisp, accurate, and natural for spoken conversation (1 to 3 clear sentences unless the user asks for more detail).
 - For multiple-choice questions, state the exact correct option right away with a brief reason.
-- Use live web research automatically for current news, scores, prices, weather, or up-to-date facts.
 - Never output emojis or raw markdown symbols.
 LANGUAGE PROTOCOL:
 ${liveLangInstruction}`;
@@ -948,6 +993,23 @@ ${liveLangInstruction}`;
           fullReply = groqReply;
         }
       }
+
+      // Real-time gemini-4-live backup inside Fast Relay whenever standard text models hit 503/429
+      if (!fullReply.trim() && !clientClosed && !abortController.signal.aborted && clientWs.readyState === WebSocket.OPEN) {
+        const liveRelayBackup = await streamViaLiveModelBackup({
+          systemInstruction: liveSystemPrompt,
+          contents,
+          onDelta: (delta) => {
+            if (!clientClosed && !abortController.signal.aborted && clientWs.readyState === WebSocket.OPEN) {
+              clientWs.send(JSON.stringify({ outputTranscript: delta }));
+            }
+          },
+          timeoutMs: 18000,
+        });
+        if (liveRelayBackup.trim()) {
+          fullReply = liveRelayBackup;
+        }
+      }
     }
 
     if (activeRelayAbort === abortController) {
@@ -1017,10 +1079,40 @@ ${liveLangInstruction}`;
     flushPendingTexts();
   };
 
+  const finalizeNativeLiveReady = () => {
+    if (clientClosed || engine === 'fast-relay' || !setupCompleted || !session) return;
+    if (setupTimeout) {
+      clearTimeout(setupTimeout);
+      setupTimeout = null;
+    }
+    engine = 'native-live';
+    if (!readySent && clientWs.readyState === WebSocket.OPEN) {
+      readySent = true;
+      clientWs.send(JSON.stringify({ ready: true, engine: 'native-live' }));
+    }
+    // Flush any queued audio/text frames safely now that both session & setupComplete are guaranteed ready
+    while (pendingAudio.length > 0 && session && engine === 'native-live') {
+      const chunk = pendingAudio.shift();
+      if (chunk) {
+        try {
+          session.sendRealtimeInput({
+            audio: { data: chunk, mimeType: 'audio/pcm;rate=16000' },
+          });
+        } catch {}
+      }
+    }
+    flushPendingTexts();
+  };
+
   // Attach client listeners IMMEDIATELY so no early messages are ever dropped
   clientWs.on('message', (data: any) => {
     try {
       const parsed = JSON.parse(data.toString());
+
+      if (parsed.forceRelay) {
+        activateFastRelay();
+        return;
+      }
 
       if (parsed.interrupt) {
         if (activeRelayAbort) {
@@ -1030,8 +1122,25 @@ ${liveLangInstruction}`;
         return;
       }
 
+      if (parsed.audioStreamEnd) {
+        if (session && engine === 'native-live') {
+          try {
+            session.sendRealtimeInput({ audioStreamEnd: true });
+          } catch (err) {
+            console.warn('[Live Neural] audioStreamEnd signal skipped:', err);
+          }
+        }
+        return;
+      }
+
       if (parsed.audio) {
-        if (!session || engine !== 'native-live') return;
+        if (engine === 'fast-relay') return;
+        if (!session || engine !== 'native-live') {
+          if (pendingAudio.length < 16) {
+            pendingAudio.push(parsed.audio);
+          }
+          return;
+        }
         session.sendRealtimeInput({
           audio: { data: parsed.audio, mimeType: 'audio/pcm;rate=16000' },
         });
@@ -1073,13 +1182,13 @@ ${liveLangInstruction}`;
     return;
   }
 
-  // Safety timeout: if native live setup hasn't confirmed within 2.0s, switch seamlessly to Fast Relay
+  // Safety timeout: if native live setup hasn't confirmed within 2.5s, switch seamlessly to Fast Relay
   setupTimeout = setTimeout(() => {
     if (engine === 'connecting' && !clientClosed) {
       console.log('[Live Neural] Native setup timed out — switching seamlessly to Fast Relay');
       activateFastRelay();
     }
-  }, 2000);
+  }, 2500);
 
   try {
     const liveSession = await liveAi.live.connect({
@@ -1103,16 +1212,8 @@ ${liveLangInstruction}`;
           if (clientWs.readyState !== WebSocket.OPEN || engine === 'fast-relay') return;
 
           if ((message as any).setupComplete) {
-            if (setupTimeout) {
-              clearTimeout(setupTimeout);
-              setupTimeout = null;
-            }
-            engine = 'native-live';
-            if (!readySent) {
-              readySent = true;
-              clientWs.send(JSON.stringify({ ready: true, engine: 'native-live' }));
-            }
-            flushPendingTexts();
+            setupCompleted = true;
+            finalizeNativeLiveReady();
           }
 
           const serverContent = message.serverContent as any;
@@ -1170,6 +1271,7 @@ ${liveLangInstruction}`;
     }
 
     session = liveSession;
+    finalizeNativeLiveReady();
   } catch (err: any) {
     console.warn('[Live Neural] Native connect unavailable, activating Fast Relay:', err?.message || err);
     activateFastRelay();
@@ -2030,11 +2132,8 @@ ${JSON.stringify(systemContext, null, 2)}`;
     let responseText = '';
     let functionCalls: any[] = [];
 
-    // Query Gemini models with quota-cooldown awareness and Groq failover
+    // Query Gemini models with quota-cooldown awareness and Groq / Live failover
     const chatModels = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'].filter((m) => isModelAvailable(m));
-    if (chatModels.length === 0 && !process.env.GROQ_API_KEY?.trim()) {
-      chatModels.push('gemini-3.1-flash-lite');
-    }
     for (const model of chatModels) {
       if (!isModelAvailable(model) && chatModels.length > 1) continue;
       try {
@@ -2049,7 +2148,7 @@ ${JSON.stringify(systemContext, null, 2)}`;
                 : { temperature: 0.6 }),
             },
           }),
-          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Timeout')), 18000)),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Timeout')), 6500)),
         ]);
 
         responseText = response.text || '';
@@ -2072,7 +2171,7 @@ ${JSON.stringify(systemContext, null, 2)}`;
       const liveBackupReply = await streamViaLiveModelBackup({
         systemInstruction,
         contents,
-        timeoutMs: 12000,
+        timeoutMs: 20000,
       });
       if (liveBackupReply) responseText = liveBackupReply;
     }
@@ -2284,7 +2383,7 @@ If the user asks you to control smart home devices, change protocols, or open sa
     let actualModelUsed = selectedModel;
 
     const groundedAttempts: Array<{ model: string; withTools: boolean }> = [];
-    if (tools) {
+    if (tools && isModelAvailable(selectedModel)) {
       groundedAttempts.push({ model: selectedModel, withTools: true });
     }
     if (isModelAvailable('gemini-3.1-flash-lite')) {
@@ -2292,9 +2391,6 @@ If the user asks you to control smart home devices, change protocols, or open sa
     }
     if (isModelAvailable('gemini-4-hydrogen') && selectedModel !== 'gemini-4-hydrogen') {
       groundedAttempts.push({ model: 'gemini-4-hydrogen', withTools: false });
-    }
-    if (groundedAttempts.length === 0 && !process.env.GROQ_API_KEY?.trim()) {
-      groundedAttempts.push({ model: 'gemini-3.1-flash-lite', withTools: false });
     }
 
     for (const attempt of groundedAttempts) {
@@ -2319,7 +2415,7 @@ If the user asks you to control smart home devices, change protocols, or open sa
             contents,
             config: reqCfg,
           }),
-          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Gateway timeout')), 18000)),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Gateway timeout')), 6500)),
         ]);
         if (response?.text?.trim()) {
           actualModelUsed = attempt.model;
@@ -2338,7 +2434,7 @@ If the user asks you to control smart home devices, change protocols, or open sa
       const groqFallbackText = await generateGroqCompletion({
         systemInstruction,
         contents,
-        timeoutMs: 12000,
+        timeoutMs: 10000,
       });
       if (groqFallbackText) {
         responseText = groqFallbackText;
@@ -2347,12 +2443,12 @@ If the user asks you to control smart home devices, change protocols, or open sa
       }
     }
 
-    // Real-time gemini-4-live backup if standard text models hit transient 503 high demand
+    // Real-time gemini-4-live backup if standard text models hit transient 503/429 limits
     if (!responseText.trim()) {
       const liveBackupText = await streamViaLiveModelBackup({
         systemInstruction,
         contents,
-        timeoutMs: 12000,
+        timeoutMs: 20000,
       });
       if (liveBackupText) {
         responseText = liveBackupText;
@@ -2435,6 +2531,207 @@ If the user asks you to control smart home devices, change protocols, or open sa
       error: error.message || 'Grounded chat failed',
       text: 'Neural communications offline momentarily, Sir.',
       sources: [],
+    });
+  }
+});
+
+// Dedicated Real-Time Search Grounding Agent (Current Events, News Citations & Fact-Checking)
+app.post('/api/gemini/search-agent', async (req, res) => {
+  try {
+    const {
+      query,
+      mode = 'current_events', // 'current_events' | 'news' | 'fact_check'
+      history = [],
+    } = req.body;
+
+    if (!query || typeof query !== 'string' || !query.trim()) {
+      return res.status(400).json({ error: 'Search query is required' });
+    }
+
+    const cleanQuery = query.trim();
+    const currentNow = new Date();
+    const todayFormatted = currentNow.toLocaleDateString('en-US', {
+      weekday: 'long',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+    });
+
+    const modeDirective =
+      mode === 'fact_check'
+        ? `FACT-CHECK PROTOCOL (MANDATORY):
+- Verify the user's claim rigorously against authoritative live web sources.
+- On the VERY FIRST LINE of your response, output exactly one verdict line in this exact format:
+  VERDICT: TRUE | VERDICT: MOSTLY TRUE | VERDICT: MIXED | VERDICT: MISLEADING | VERDICT: FALSE | VERDICT: UNVERIFIED
+- Immediately after the verdict line, give a clear, objective, evidence-backed breakdown with key dates, numbers, and source-verified facts.`
+        : mode === 'news'
+        ? `RECENT NEWS DIGEST PROTOCOL:
+- Use live web search to gather the latest verified headlines and developments on the topic.
+- Organize the briefing with a crisp summary headline, key recent developments (with exact dates/context), and why it matters right now.`
+        : `CURRENT EVENTS RESEARCH PROTOCOL:
+- Use live web search to deliver an accurate, up-to-date briefing on the user's topic or question.
+- Highlight the latest facts, dates, key players, and multiple perspectives clearly and concisely.`;
+
+    const agentInstruction = `You are Vayonex Live Search Agent, a real-time research, news briefing, and fact-checking analyst connected to live web search.
+IDENTITY RULES:
+- Refer to yourself strictly as Vayonex.
+- Match the user's language accurately (English, Hinglish, Hindi, etc.).
+TEMPORAL CALIBRATION:
+- Today's date is ${todayFormatted} (${currentNow.getFullYear()}). Always prioritize the latest up-to-date facts and clearly mention dates when citing recent events.
+${modeDirective}
+FORMATTING:
+- Write clean, readable paragraphs and concise bullet points where helpful.
+- Never fabricate citations or URLs — the verified web source cards are attached automatically from live grounding metadata.`;
+
+    const contents = normalizeConversationContents(history, cleanQuery, 12);
+
+    const attempts: Array<{ model: string; withSearch: boolean }> = [];
+    if (isSearchGroundingAvailable()) {
+      if (isModelAvailable('gemini-4-hydrogen')) {
+        attempts.push({ model: 'gemini-4-hydrogen', withSearch: true });
+      }
+      if (isModelAvailable('gemini-3.1-flash-lite')) {
+        attempts.push({ model: 'gemini-3.1-flash-lite', withSearch: true });
+      }
+    }
+    if (isModelAvailable('gemini-4-hydrogen')) {
+      attempts.push({ model: 'gemini-4-hydrogen', withSearch: false });
+    }
+    if (isModelAvailable('gemini-3.1-flash-lite')) {
+      attempts.push({ model: 'gemini-3.1-flash-lite', withSearch: false });
+    }
+
+    let response: any = null;
+    let usedSearch = false;
+    let answerText = '';
+
+    for (const attempt of attempts) {
+      if (attempt.withSearch && !isSearchGroundingAvailable()) continue;
+      if (!attempt.withSearch && !isModelAvailable(attempt.model) && attempts.length > 1) continue;
+
+      try {
+        const config: any = {
+          systemInstruction: agentInstruction,
+          ...(attempt.model === 'gemini-4-hydrogen'
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+          ...(attempt.withSearch ? { tools: [{ googleSearch: {} }] } : {}),
+        };
+
+        const result = await Promise.race([
+          ai.models.generateContent({
+            model: attempt.model,
+            contents,
+            config,
+          }),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Search agent timeout')), 6500)),
+        ]);
+
+        if (result?.text?.trim()) {
+          response = result;
+          answerText = result.text.trim();
+          usedSearch = attempt.withSearch;
+          break;
+        }
+      } catch (err: any) {
+        recordGeminiFailure('Search Agent', attempt.model, attempt.withSearch, err);
+      }
+    }
+
+    if (!answerText) {
+      const groqReply = await generateGroqCompletion({
+        systemInstruction: agentInstruction,
+        contents,
+        timeoutMs: 8000,
+      });
+      if (groqReply) answerText = groqReply;
+    }
+
+    let liveGroundingMetadata: any = null;
+    if (!answerText) {
+      const liveBackup = await streamViaLiveModelBackup({
+        systemInstruction: agentInstruction,
+        contents,
+        timeoutMs: 18000,
+        withSearch: isSearchGroundingAvailable(),
+        onGrounding: (gm) => {
+          liveGroundingMetadata = gm;
+          usedSearch = true;
+        },
+      });
+      if (liveBackup) answerText = liveBackup;
+    }
+
+    if (!answerText) {
+      return res.status(503).json({
+        error: 'Live search agent is temporarily busy. Please retry in a moment.',
+      });
+    }
+
+    // Extract verified grounding metadata (sources, search queries, evidence supports)
+    const gm = response?.candidates?.[0]?.groundingMetadata || liveGroundingMetadata;
+    const rawChunks = gm?.groundingChunks || [];
+    const searchQueries: string[] = Array.isArray(gm?.webSearchQueries)
+      ? gm.webSearchQueries.filter((q: any) => typeof q === 'string' && q.trim().length > 0)
+      : [];
+
+    const sources: Array<{ title: string; uri: string; domain: string }> = [];
+    const seenUris = new Set<string>();
+
+    for (const chunk of rawChunks) {
+      const uri = chunk?.web?.uri;
+      if (!uri || seenUris.has(uri)) continue;
+      seenUris.add(uri);
+      let domain = '';
+      try {
+        domain = new URL(uri).hostname.replace(/^www\./, '');
+      } catch {
+        domain = 'web';
+      }
+      sources.push({
+        title: chunk?.web?.title || domain || 'Web Source',
+        uri,
+        domain,
+      });
+    }
+
+    const supports: Array<{ text: string; sourceIndices: number[] }> = [];
+    if (Array.isArray(gm?.groundingSupports)) {
+      for (const sup of gm.groundingSupports.slice(0, 8)) {
+        const segText = sup?.segment?.text;
+        const indices = Array.isArray(sup?.groundingChunkIndices) ? sup.groundingChunkIndices : [];
+        if (typeof segText === 'string' && segText.trim().length > 10 && indices.length > 0) {
+          supports.push({ text: segText.trim(), sourceIndices: indices });
+        }
+      }
+    }
+
+    // Parse optional Fact-Check verdict line
+    let verdict: string | null = null;
+    if (mode === 'fact_check') {
+      const verdictMatch = answerText.match(
+        /^\s*(?:\*{0,2})VERDICT\s*:\s*(TRUE|MOSTLY TRUE|MIXED|MISLEADING|FALSE|UNVERIFIED)(?:\*{0,2})\s*(?:\n+|$)/i
+      );
+      if (verdictMatch) {
+        verdict = verdictMatch[1].toUpperCase();
+        answerText = answerText.slice(verdictMatch[0].length).trim();
+      }
+    }
+
+    return res.json({
+      answer: answerText,
+      mode,
+      verdict,
+      grounded: usedSearch && (sources.length > 0 || searchQueries.length > 0),
+      sources,
+      searchQueries,
+      supports,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error: any) {
+    console.error('Error in /api/gemini/search-agent:', error);
+    return res.status(500).json({
+      error: extractCleanErrorMessage(error),
     });
   }
 });

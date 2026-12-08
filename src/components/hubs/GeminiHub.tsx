@@ -143,7 +143,7 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
           text: m.text,
         }));
 
-      const res = await fetch('/api/gemini/grounded-chat', {
+      let res = await fetch('/api/gemini/grounded-chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -155,15 +155,40 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
         }),
       });
 
+      let data: any = await res.json().catch(() => ({}));
+
+      // Seamless backup failover to /api/gemini/chat if grounded-chat encounters a transient relay error
+      if (!res.ok || !data?.text) {
+        const backupRes = await fetch('/api/gemini/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: userMsgText,
+            history: historyPayload,
+          }),
+        });
+        const backupData: any = await backupRes.json().catch(() => ({}));
+        if (backupRes.ok && backupData?.text) {
+          res = backupRes;
+          data = {
+            text: backupData.text,
+            groundingType: 'none',
+            sources: [],
+            searchQueries: [],
+          };
+        } else if (backupData?.error || backupData?.text) {
+          data = backupData;
+        }
+      }
+
       const elapsed = Math.round(performance.now() - startTime);
       setLastLatencyMs(elapsed);
 
-      if (res.ok) {
-        const data = await res.json();
+      if (res.ok && data?.text) {
         const modelMessage: ChatMessage = {
           id: 'model_' + Date.now(),
           sender: 'model',
-          text: data.text || 'Neural response empty.',
+          text: data.text,
           timestamp: new Date(),
           modelUsed: 'Vayonex Neural Core',
           groundingType: data.groundingType || 'none',
@@ -176,7 +201,10 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
         const errorMsg: ChatMessage = {
           id: 'err_' + Date.now(),
           sender: 'model',
-          text: 'Communications relay error. Status ' + res.status,
+          text:
+            data?.error ||
+            data?.text ||
+            'Vayonex Neural Core is temporarily busy. Please try sending your message again.',
           timestamp: new Date(),
           groundingType: 'none',
         };
@@ -186,7 +214,7 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
       const errorMsg: ChatMessage = {
         id: 'err_' + Date.now(),
         sender: 'model',
-        text: 'Failed to connect to Vayonex neural backend: ' + err.message,
+        text: 'Unable to reach Vayonex Neural Core right now. Please try again in a moment.',
         timestamp: new Date(),
         groundingType: 'none',
       };

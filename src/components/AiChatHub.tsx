@@ -591,62 +591,90 @@ export const AiChatHub: React.FC<AiChatHubProps> = ({ onOpenLiveVoice }) => {
 
       // HTTP SSE STREAM PATH (Deep Research or automatic fallback if Live WS unavailable)
       if (!answeredViaLive) {
-        const response = await fetch('/api/gemini/chat-stream', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            message: text,
-            history: historyPayload,
-            useSearch: effectiveSearch,
-            deepResearch,
-            languageMode,
-            speedMode: liveFastMode || !deepResearch ? 'fast' : 'balanced',
-          }),
-          signal: controller.signal,
-        });
+        try {
+          const response = await fetch('/api/gemini/chat-stream', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              message: text,
+              history: historyPayload,
+              useSearch: effectiveSearch,
+              deepResearch,
+              languageMode,
+              speedMode: liveFastMode || !deepResearch ? 'fast' : 'balanced',
+            }),
+            signal: controller.signal,
+          });
 
-        if (!response.ok || !response.body) {
-          throw new Error(`Server error (${response.status})`);
-        }
+          if (!response.ok || !response.body) {
+            throw new Error(`Server error (${response.status})`);
+          }
 
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
 
-          buffer += decoder.decode(value, { stream: true });
-          const events = buffer.split('\n\n');
-          buffer = events.pop() || '';
+            buffer += decoder.decode(value, { stream: true });
+            const events = buffer.split('\n\n');
+            buffer = events.pop() || '';
 
-          for (const rawEvent of events) {
-            const dataLine = rawEvent
-              .split('\n')
-              .find((l) => l.startsWith('data: '));
-            if (!dataLine) continue;
+            for (const rawEvent of events) {
+              const dataLine = rawEvent
+                .split('\n')
+                .find((l) => l.startsWith('data: '));
+              if (!dataLine) continue;
 
-            try {
-              const payload = JSON.parse(dataLine.slice(6));
-              if (payload.type === 'chunk' && payload.text) {
-                if (firstTokenMs === null) {
-                  firstTokenMs = Math.max(40, Math.round(performance.now() - requestStart));
+              try {
+                const payload = JSON.parse(dataLine.slice(6));
+                if (payload.type === 'chunk' && payload.text) {
+                  if (firstTokenMs === null) {
+                    firstTokenMs = Math.max(40, Math.round(performance.now() - requestStart));
+                  }
+                  accumulatedText += payload.text;
+                  scheduleStreamPaint();
+                } else if (payload.type === 'done') {
+                  finalSources = payload.sources || [];
+                  finalQueries = payload.searchQueries || [];
+                  finalDeepResearched = Boolean(payload.deepResearched ?? deepResearch);
+                  finalGroundingType = payload.groundingType || (effectiveSearch ? 'search' : 'none');
+                } else if (payload.type === 'error') {
+                  throw new Error(payload.error || 'AI response error');
                 }
-                accumulatedText += payload.text;
-                scheduleStreamPaint();
-              } else if (payload.type === 'done') {
-                finalSources = payload.sources || [];
-                finalQueries = payload.searchQueries || [];
-                finalDeepResearched = Boolean(payload.deepResearched ?? deepResearch);
-                finalGroundingType = payload.groundingType || (effectiveSearch ? 'search' : 'none');
-              } else if (payload.type === 'error') {
-                throw new Error(payload.error || 'AI response error');
+              } catch (parseErr: any) {
+                if (parseErr?.message && parseErr.message !== 'Unexpected end of JSON input') {
+                  throw parseErr;
+                }
               }
-            } catch (parseErr: any) {
-              if (parseErr?.message && parseErr.message !== 'Unexpected end of JSON input') {
-                throw parseErr;
+            }
+          }
+        } catch (streamErr: any) {
+          if (streamErr?.name === 'AbortError') {
+            throw streamErr;
+          }
+          // Seamless fallback to /api/gemini/chat if SSE stream failed before producing text
+          if (!accumulatedText.trim()) {
+            const fallbackRes = await fetch('/api/gemini/chat', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                message: text,
+                history: historyPayload,
+              }),
+              signal: controller.signal,
+            });
+            const fallbackData: any = await fallbackRes.json().catch(() => ({}));
+            if (fallbackRes.ok && fallbackData?.text) {
+              if (firstTokenMs === null) {
+                firstTokenMs = Math.max(40, Math.round(performance.now() - requestStart));
               }
+              accumulatedText = fallbackData.text;
+              scheduleStreamPaint();
+            } else {
+              throw streamErr;
             }
           }
         }
