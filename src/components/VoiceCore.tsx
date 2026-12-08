@@ -27,6 +27,7 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { ArcReactor } from './ArcReactor';
+import { LiveAudioWaveform, WaveformMode } from './LiveAudioWaveform';
 import { JarvisMessage, SmartHomeState } from '../types';
 import { voiceService, VoiceMode, SpeechLang } from '../services/voiceService';
 import { audioFx } from '../services/audioFx';
@@ -49,6 +50,7 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
   onOpenLiveVoice,
 }) => {
   const [isListening, setIsListening] = useState(false);
+  const [isAssistantActive, setIsAssistantActive] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [interimText, setInterimText] = useState('');
   const [textInput, setTextInput] = useState('');
@@ -63,16 +65,13 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
   const [ignoredSpeech, setIgnoredSpeech] = useState<string>('');
   const [wakeWordDetected, setWakeWordDetected] = useState<boolean>(false);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const waveInputAnalyserRef = useRef<AnalyserNode | null>(null);
+  const waveOutputAnalyserRef = useRef<AnalyserNode | null>(null);
+  const waveFallbackLevelRef = useRef<number>(28);
 
-  // Auto-start listening on mount if auto-conversation is enabled
+  // Keep microphone OFF by default until the user explicitly clicks Talk to Vayonex or Live Voice
   useEffect(() => {
-    if (voiceService.getAutoConversationMode()) {
-      try {
-        voiceService.startListening();
-      } catch (err) {
-        console.warn('Auto-listening start on mount deferred until user interaction:', err);
-      }
-    }
+    setIsListening(false);
   }, []);
 
   // Concurrency & Deduplication locks
@@ -80,7 +79,7 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
   const lastCommandTimeRef = useRef(0);
   const lastCommandTextRef = useRef('');
 
-  const executeCommand = async (command: string) => {
+  const executeCommand = async (command: string, silentReply: boolean = false) => {
     const trimmed = command.trim();
     if (!trimmed) return;
 
@@ -103,7 +102,8 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
       const jarvisReply = await onProcessCommand(trimmed);
       isProcessingRef.current = false;
       setIsProcessing(false);
-      if (jarvisReply && !isMuted) {
+      // Normal typed text chat stays silent; voice commands speak back
+      if (jarvisReply && !isMuted && !silentReply) {
         voiceService.speak(jarvisReply).catch(console.warn);
       }
     } catch (err) {
@@ -114,8 +114,8 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
   };
 
   useEffect(() => {
-    // Wake Word Regex for phonetic flexibility (AIGPT, GPT, or legacy Jarvis)
-    const WAKE_WORD_REGEX = /(?:hey\s+|ok\s+|okay\s+|sun\s+|suno\s+)?(?:ai\s*gpt|gpt|jarvis|service|jabbar|jervis|javis|zarvis|jarwis)\b/i;
+    // Wake Word Regex for phonetic flexibility (Vayonex, GPT, or legacy Jarvis)
+    const WAKE_WORD_REGEX = /(?:hey\s+|ok\s+|okay\s+|sun\s+|suno\s+)?(?:vayonex|vayo\s*nex|bionex|bio\s*nex|ai\s*gpt|gpt|jarvis|service|jabbar|jervis|javis|zarvis|jarwis)\b/i;
 
     voiceService.registerCallbacks(
       (transcript, isFinal) => {
@@ -132,11 +132,11 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
               audioFx.playAcknowledge();
               setTimeout(() => setWakeWordDetected(false), 3000);
 
-              // Extract directive after Jarvis
+              // Extract directive after Vayonex
               const cleanDirective = transcript.replace(WAKE_WORD_REGEX, '').trim();
               executeCommand(cleanDirective || transcript);
             } else {
-              // User spoke without saying Jarvis and no action verb: filter casual background murmur
+              // User spoke without saying Vayonex and no action verb: filter casual background murmur
               setIgnoredSpeech(transcript);
               console.log('[Wake-Word Guard] Casual chatter filtered:', transcript);
             }
@@ -185,14 +185,34 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
     }
   }, [messages, hudMode]);
 
+  // Keep the voice wave dynamically reactive to speech, listening, and processing states
+  useEffect(() => {
+    if (isSpeaking) {
+      waveFallbackLevelRef.current = 76;
+    } else if (interimText) {
+      waveFallbackLevelRef.current = 58 + Math.min(35, interimText.length * 2);
+    } else if (isProcessing) {
+      waveFallbackLevelRef.current = 54;
+    } else if (isListening || isAssistantActive) {
+      waveFallbackLevelRef.current = 38;
+    } else {
+      waveFallbackLevelRef.current = 26;
+    }
+  }, [isSpeaking, interimText, isProcessing, isListening, isAssistantActive]);
+
   const handleToggleMic = () => {
     audioFx.playClick();
-    if (isListening) {
+    if (isAssistantActive || isListening) {
+      setIsAssistantActive(false);
+      setIsAutoConversation(false);
+      voiceService.setAutoConversationMode(false);
       voiceService.stopListening();
-      setIsListening(false);
+      voiceService.stopSpeaking();
     } else {
+      setIsAssistantActive(true);
+      setIsAutoConversation(true);
+      voiceService.setAutoConversationMode(true);
       voiceService.startListening();
-      setIsListening(true);
     }
   };
 
@@ -201,7 +221,8 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
     if (!textInput.trim() || isProcessing) return;
     const cmd = textInput.trim();
     setTextInput('');
-    executeCommand(cmd);
+    // Normal typed chat stays completely silent
+    executeCommand(cmd, true);
   };
 
   const handleToggleMute = () => {
@@ -236,26 +257,25 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
 
   const handleTestVocalLink = () => {
     audioFx.playClick();
-    const sampleHinglish = "AI GPT vocal audio link fully operational hai, Sir. Main aapko saaf sun aur bol sakta hoon!";
-    voiceService.speak(sampleHinglish);
+    const sampleEnglish = "Vayonex voice audio link is fully operational, Sir. Speech output and recognition are calibrated.";
+    voiceService.speak(sampleEnglish);
   };
 
-  const hinglishCommands = [
-    'AI GPT, chup ho jao',
-    'AI GPT, wake up',
-    'AI GPT, background me khojo ki ISRO ka agla mission kya hai',
-    'AI GPT, YouTube pe subscribers badhane ki strategy kya hai?',
-    'AI GPT, video link analyze karo',
-    'AI GPT, Google ads kholo',
-    'AI GPT, Windows apps kholo',
-    'AI GPT, calculator open karo',
-    'AI GPT, sabhi lights on kar do',
-    'AI GPT, temperature 72 kar do',
-    'AI GPT, House Party protocol chalu karo',
-    'AI GPT, defense protocol activate karo',
-    'AI GPT, YouTube pe AC/DC gaana lagao',
-    'AI GPT, mera schedule kya hai aaj ka?',
-    'AI GPT, kaise ho?',
+  const quickCommands = [
+    'Vayonex, open AI Chat',
+    'Vayonex, open Windows apps',
+    'Vayonex, open Calculator',
+    'Vayonex, open Notepad',
+    'Vayonex, open Windows settings',
+    'Vayonex, turn on all lights',
+    'Vayonex, set temperature to 72',
+    'Vayonex, activate House Party protocol',
+    'Vayonex, activate Defense protocol',
+    'Vayonex, play trending music on YouTube',
+    'Vayonex, check my schedule today',
+    'Vayonex, analyze video link',
+    'Vayonex, quiet mode',
+    'Vayonex, wake up',
   ];
 
   const latestJarvisMsg = [...messages].reverse().find((m) => m.sender === 'jarvis');
@@ -268,37 +288,37 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
           type="button"
           onClick={() => {
             audioFx.playReactorPulse();
-            voiceService.speak("AI GPT Mark 85 core fully operational, Sir. Voice recognition active.");
           }}
           className="flex items-center gap-3 text-left hover:opacity-90 transition-all cursor-pointer group"
-          title="Click for AI GPT Vocal Status Diagnostic"
+          title="Vayonex Core Status"
         >
-          <div className="w-3 h-3 rounded-full bg-cyan-400 animate-ping" />
+          <div className="w-3 h-3 rounded-full bg-cyan-400 animate-pulse" />
           <div>
-            <div className="text-[11px] font-mono-tech text-cyan-400 uppercase tracking-widest flex items-center gap-2 group-hover:text-cyan-300">
-              <span className="font-bold underline decoration-cyan-500/50">AI GPT CORE MARK 85</span>
-              <span className="text-emerald-400 font-semibold">• VOICE OUTPUT: ACTIVE</span>
-              {isAutoConversation && (
-                <span className="px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-400/50 text-[10px] animate-pulse">
+            <div className="text-[11px] font-mono-tech text-cyan-400 uppercase tracking-widest flex flex-wrap items-center gap-2 group-hover:text-cyan-300">
+              <span className="font-bold underline decoration-cyan-500/50">VAYONEX CORE MARK 85</span>
+              <span className="text-emerald-400 font-semibold">• CORE ACTIVE</span>
+              {isAutoConversation ? (
+                <span className="px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-400/50 text-[10px]">
                   AUTO-CONVERSATION ACTIVE // HANDS-FREE LOOP
                 </span>
-              )}
+              ) : null}
             </div>
             <div className="font-hud text-base text-slate-100 font-semibold tracking-wider group-hover:text-white transition-colors">
               {isSpeaking
-                ? 'BOL RAHA HOON (VOICE TRANSMITTING)...'
+                ? 'SPEAKING (AUDIO TRANSMITTING)...'
                 : isListening
-                ? 'AAPKO SUN RAHA HOON (LISTENING IN HINGLISH)...'
+                ? 'LISTENING FOR VOICE COMMANDS...'
                 : isProcessing
-                ? 'COMMAND PROCESS HO RAHA HAI...'
-                : 'AWAITING VOCAL DIRECTIVE, SIR (CLICK TO DIAGNOSE)'}
+                ? 'PROCESSING COMMAND...'
+                : 'READY — CLICK LIVE VOICE TO TALK'}
             </div>
           </div>
         </button>
 
         {/* Audio settings & Language toggle */}
         <div className="flex flex-wrap items-center gap-2">
-          {/* Wake-Word Only Reaction Guard Toggle ("Jarvis bolne par hi react kare") */}
+
+          {/* Wake-Word Only Reaction Guard Toggle */}
           <button
             onClick={handleToggleWakeWordOnly}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-mono-tech uppercase border transition-all ${
@@ -306,10 +326,10 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
                 ? 'bg-cyan-950/80 hover:bg-cyan-900/80 text-cyan-300 border-cyan-400 shadow-[0_0_12px_rgba(0,240,255,0.35)] font-semibold'
                 : 'bg-slate-800 hover:bg-slate-700 text-slate-400 border-slate-700'
             }`}
-            title="When active, AI GPT only listens and reacts when addressed as 'AI GPT' (e.g., 'AI GPT ye specific song play karo'). Casual room talk is ignored."
+            title="When active, Vayonex only responds when addressed as 'Vayonex'. Background conversation is ignored."
           >
-            <Shield className={`w-3.5 h-3.5 ${isWakeWordOnly ? 'text-cyan-400 animate-pulse' : 'text-slate-500'}`} />
-            <span>Wake-Word: {isWakeWordOnly ? 'AI GPT ONLY (GUARDED)' : 'OPEN MIC'}</span>
+            <Shield className={`w-3.5 h-3.5 ${isWakeWordOnly ? 'text-cyan-400' : 'text-slate-500'}`} />
+            <span>Wake-Word: {isWakeWordOnly ? 'VAYONEX ONLY' : 'OPEN MIC'}</span>
           </button>
 
           {/* Automatic Continuous Conversation Toggle */}
@@ -320,24 +340,24 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
                 ? 'bg-cyan-950/70 hover:bg-cyan-900/70 text-cyan-300 border-cyan-400 shadow-[0_0_12px_rgba(0,240,255,0.35)]'
                 : 'bg-slate-800 hover:bg-slate-700 text-slate-400 border-slate-700'
             }`}
-            title="Automatic continuous hands-free voice loop like an AI assistant: speak -> execute -> speak response -> auto-listen"
+            title="Continuous hands-free voice loop: listen, execute, respond, and resume listening"
           >
-            <Activity className={`w-3.5 h-3.5 ${isAutoConversation ? 'text-cyan-400 animate-spin' : 'text-slate-500'}`} />
-            <span>Auto-Listen: {isAutoConversation ? 'CONTINUOUS LOOP' : 'MANUAL'}</span>
+            <Activity className={`w-3.5 h-3.5 ${isAutoConversation ? 'text-cyan-400' : 'text-slate-500'}`} />
+            <span>Auto-Listen: {isAutoConversation ? 'CONTINUOUS' : 'MANUAL'}</span>
           </button>
 
-          {/* Gemini 3.8 Live Voice Button */}
+          {/* Live Voice Button */}
           {onOpenLiveVoice && (
             <button
               onClick={() => {
                 audioFx.playClick();
                 onOpenLiveVoice();
               }}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-hud font-bold uppercase bg-gradient-to-r from-cyan-600 to-emerald-600 hover:from-cyan-500 hover:to-emerald-500 text-slate-950 shadow-md shadow-cyan-500/20 border border-cyan-400/50 transition-all"
-              title="Launch Gemini 3.8 Live API Real-Time Voice Stream"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-hud font-bold uppercase bg-gradient-to-r from-cyan-600 to-emerald-600 hover:from-cyan-500 hover:to-emerald-500 text-slate-950 shadow-md shadow-cyan-500/20 border border-cyan-400/50 transition-all cursor-pointer"
+              title="Launch Real-Time Live Voice Stream"
             >
-              <Radio className="w-3.5 h-3.5 animate-pulse" />
-              <span>Gemini 3.8 Live</span>
+              <Radio className="w-3.5 h-3.5" />
+              <span>Live Voice</span>
             </button>
           )}
 
@@ -349,21 +369,21 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
                 ? 'bg-emerald-950/60 hover:bg-emerald-900/60 text-emerald-300 border-emerald-500/50 shadow-[0_0_10px_rgba(16,185,129,0.25)]'
                 : 'bg-slate-800 hover:bg-slate-700 text-slate-400 border-slate-700'
             }`}
-            title="When Background Mode is active, AI GPT continuously listens in the background"
+            title="Keep voice recognition active in the background"
           >
-            <Radio className={`w-3.5 h-3.5 ${isBackground ? 'text-emerald-400 animate-pulse' : 'text-slate-500'}`} />
-            <span>Background: {isBackground ? 'ALWAYS ACTIVE' : 'PUSH TO TALK'}</span>
+            <Radio className={`w-3.5 h-3.5 ${isBackground ? 'text-emerald-400' : 'text-slate-500'}`} />
+            <span>Background: {isBackground ? 'ACTIVE' : 'PUSH TO TALK'}</span>
           </button>
 
           {/* Language Selector */}
           <button
             onClick={handleSwitchLanguage}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-mono-tech uppercase bg-cyan-950/50 hover:bg-cyan-900/50 text-cyan-300 border border-cyan-500/40 transition-all"
-            title="Toggle Speech Recognition Language"
+            title="Switch Speech Recognition Language"
           >
             <Globe className="w-3.5 h-3.5 text-cyan-400" />
             <span>
-              Lang: {speechLang === 'en-IN' ? 'Hinglish (India)' : speechLang === 'hi-IN' ? 'Hindi (India)' : 'English (US)'}
+              Lang: {speechLang === 'en-IN' ? 'English (IN)' : speechLang === 'hi-IN' ? 'Hindi (IN)' : 'English (US)'}
             </span>
           </button>
 
@@ -371,7 +391,7 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
           <button
             onClick={handleTestVocalLink}
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-mono-tech uppercase bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/30 transition-all"
-            title="Test AI GPT speech out loud"
+            title="Test Vayonex voice output"
           >
             <Play className="w-3 h-3 fill-current" />
             <span>Test Voice</span>
@@ -381,13 +401,13 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
           <button
             onClick={handleSwitchVoiceMode}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-mono-tech uppercase bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-500/30 transition-all"
-            title="Toggle between Native Ultra-fast Voice and Gemini Neural TTS"
+            title="Switch between Instant Browser Audio and Neural HD Voice"
           >
             <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
-            <span>Voice: {voiceMode === 'browser-speech' ? 'Instant Audio' : 'Gemini Neural'}</span>
+            <span>Voice: {voiceMode === 'browser-speech' ? 'Instant Audio' : 'Neural HD'}</span>
           </button>
 
-          {/* Automatic Quiet / Sleep Mode Button */}
+          {/* Quiet / Sleep Mode Button */}
           <button
             onClick={handleToggleQuietMode}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-mono-tech uppercase border transition-all ${
@@ -395,10 +415,10 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
                 ? 'bg-amber-950/70 hover:bg-amber-900/70 text-amber-300 border-amber-400 shadow-[0_0_12px_rgba(245,158,11,0.35)]'
                 : 'bg-slate-800 hover:bg-slate-700 text-slate-400 border-slate-700'
             }`}
-            title="Make AI GPT quiet / sleep mode. Say 'AI GPT chup ho jao' or 'wake up' anytime"
+            title="Silence voice output (Sleep Mode). Say 'Vayonex wake up' anytime to resume."
           >
-            <VolumeX className={`w-3.5 h-3.5 ${isQuietMode ? 'text-amber-400 animate-pulse' : 'text-slate-500'}`} />
-            <span>{isQuietMode ? 'QUIET ACTIVE (SLEEP)' : 'QUIET'}</span>
+            <VolumeX className={`w-3.5 h-3.5 ${isQuietMode ? 'text-amber-400' : 'text-slate-500'}`} />
+            <span>{isQuietMode ? 'QUIET ACTIVE' : 'QUIET'}</span>
           </button>
 
           {/* Mute Toggle */}
@@ -439,14 +459,14 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
               <span>{isWakeWordOnly ? '🛡️ WAKE-WORD GUARD ACTIVE' : 'OPEN MIC MODE'}</span>
               {wakeWordDetected && (
                 <span className="px-1.5 py-0.5 rounded bg-emerald-500/30 text-emerald-300 border border-emerald-400/50 text-[10px] animate-pulse">
-                  ⚡ "AI GPT" DETECTED // EXECUTING
+                  ⚡ "Vayonex" DETECTED // EXECUTING
                 </span>
               )}
             </div>
             <div className="text-[11px] text-slate-300 font-mono-tech">
               {isWakeWordOnly
-                ? 'AI GPT only reacts when you call its name: "AI GPT [command]". Casual room conversation is filtered out.'
-                : 'AI GPT processes all spoken phrases continuously without requiring its name.'}
+                ? 'Vayonex only reacts when you call its name: "Vayonex [command]". Casual room conversation is filtered out.'
+                : 'Vayonex processes all spoken phrases continuously without requiring its name.'}
             </div>
           </div>
         </div>
@@ -466,10 +486,10 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
             <div className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping" />
             <div>
               <strong className="text-amber-300 uppercase tracking-wider block">
-                AI GPT IS QUIET // SLEEP MODE ACTIVE
+                VAYONEX IS QUIET // SLEEP MODE ACTIVE
               </strong>
               <span className="text-amber-400/80 text-[11px]">
-                Voice output is silenced. Say "AI GPT wake up", "AI GPT suno", or click Wake Up to resume speaking.
+                Voice output is silenced. Say "Vayonex wake up" or click Wake Up to resume speaking.
               </span>
             </div>
           </div>
@@ -478,11 +498,11 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
               audioFx.playClick();
               setIsQuietMode(false);
               voiceService.setQuietMode(false);
-              voiceService.speak("AI GPT awake and online, Sir! Bataiye kya madad karoon?");
+              voiceService.speak("Vayonex is awake and online, Sir. How may I assist you?");
             }}
             className="px-4 py-1.5 rounded bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold uppercase text-[11px] shadow-md transition-all cursor-pointer"
           >
-            Wake Up AI GPT
+            Wake Up Vayonex
           </button>
         </div>
       )}
@@ -497,8 +517,8 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
               <span>Acoustic Neural Bus</span>
             </div>
             <div className="flex justify-between text-slate-400">
-              <span>LINGUISTIC ENGINE:</span>
-              <span className="text-cyan-300 font-semibold">Hinglish / English</span>
+              <span>LANGUAGE ENGINE:</span>
+              <span className="text-cyan-300 font-semibold">Multilingual Auto</span>
             </div>
             <div className="flex justify-between text-slate-400">
               <span>SPEECH RESPONSE:</span>
@@ -506,12 +526,12 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
             </div>
             <div className="flex justify-between text-slate-400">
               <span>LATENCY:</span>
-              <span className="text-emerald-400">&lt; 50ms (Zero Lag)</span>
+              <span className="text-emerald-400">&lt; 50ms</span>
             </div>
             <div className="flex justify-between text-slate-400">
               <span>MIC STATUS:</span>
-              <span className={isListening ? 'text-cyan-400 animate-pulse font-bold' : 'text-slate-500'}>
-                {isListening ? 'LISTENING NOW' : 'IDLE'}
+              <span className={isListening ? 'text-cyan-400 font-bold' : 'text-slate-500'}>
+                {isListening ? 'LISTENING' : 'IDLE'}
               </span>
             </div>
           </div>
@@ -521,10 +541,10 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
               Language Decoder
             </div>
             <div className="text-slate-300">
-              Model: <strong className="text-cyan-300">en-IN Hinglish Neural Matrix</strong>
+              Model: <strong className="text-cyan-300">Vayonex Multilingual Matrix</strong>
             </div>
             <div className="text-slate-400 text-[11px]">
-              Hindi & English phonemes mapped with 0 latency.
+              Supports English, Hindi, Hinglish, and global languages seamlessly.
             </div>
           </div>
         </div>
@@ -532,61 +552,77 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
         {/* Center: Arc Reactor & Activation Button */}
         <div className="lg:col-span-6 flex flex-col items-center justify-center space-y-4">
           <ArcReactor
-            isListening={isListening}
+            isListening={isListening || isAssistantActive}
             isSpeaking={isSpeaking}
             powerLevel={smartHomeState.arcReactor.batteryLevel}
             protocol={smartHomeState.protocol}
-            onClick={handleToggleMic}
+            onClick={onOpenLiveVoice ? onOpenLiveVoice : handleToggleMic}
           />
 
-          {/* Glowing Mic Activation Button */}
-          <div className="flex flex-col items-center gap-2">
-            <button
-              onClick={handleToggleMic}
-              disabled={isProcessing}
-              className={`relative group px-8 py-3.5 rounded-full font-hud text-sm uppercase tracking-widest font-bold transition-all flex items-center gap-3 border shadow-lg ${
-                isListening
-                  ? 'bg-red-500/20 border-red-400 text-red-200 shadow-[0_0_30px_rgba(239,68,68,0.5)] animate-pulse'
-                  : 'bg-cyan-500 hover:bg-cyan-400 border-cyan-300 text-slate-950 shadow-[0_0_30px_rgba(0,240,255,0.4)]'
-              }`}
-            >
-              {isListening ? (
-                <>
-                  <MicOff className="w-5 h-5 text-red-400 animate-bounce" />
-                  <span>MIC BAND KAREIN (STOP LISTENING)</span>
-                </>
-              ) : (
-                <>
-                  <Mic className="w-5 h-5" />
-                  <span>AI GPT SE BAAT KAREIN (SPEAK TO AI GPT)</span>
-                </>
+          {/* Live Voice Assistant & Voice Controls */}
+          <div className="flex flex-col items-center gap-2.5">
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              {onOpenLiveVoice && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    audioFx.playClick();
+                    onOpenLiveVoice();
+                  }}
+                  className="px-6 py-3 rounded-lg font-hud text-xs sm:text-sm uppercase tracking-wider font-bold transition-all flex items-center gap-2.5 border bg-cyan-500 hover:bg-cyan-400 border-cyan-300 text-slate-950 shadow-[0_0_24px_rgba(0,240,255,0.35)] whitespace-nowrap cursor-pointer"
+                >
+                  <Radio className="w-4 h-4" />
+                  <span>LIVE VOICE ASSISTANT</span>
+                </button>
               )}
-            </button>
-            <span className="text-[11px] font-mono-tech text-slate-400 uppercase tracking-wider">
-              {isListening
-                ? 'Hinglish ya English me bolein, AI GPT turant sunega'
-                : 'Click karein aur Hinglish me kuch bhi bolein'}
+
+              <button
+                onClick={handleToggleMic}
+                className={`relative group px-5 py-3 rounded-lg font-hud text-xs sm:text-sm uppercase tracking-wider font-bold transition-all flex items-center gap-2 border shadow-lg whitespace-nowrap cursor-pointer ${
+                  isAssistantActive || isListening
+                    ? 'bg-red-500/20 border-red-400 text-red-200 shadow-[0_0_24px_rgba(239,68,68,0.4)]'
+                    : 'bg-slate-900 hover:bg-slate-800 border-cyan-500/40 text-cyan-200'
+                }`}
+              >
+                {isAssistantActive || isListening ? (
+                  <>
+                    <MicOff className="w-4 h-4 text-red-400" />
+                    <span>STOP ASSISTANT</span>
+                  </>
+                ) : (
+                  <>
+                    <Mic className="w-4 h-4" />
+                    <span>QUICK MIC</span>
+                  </>
+                )}
+              </button>
+            </div>
+            <span className="text-[11px] font-mono-tech text-slate-400 uppercase tracking-wider text-center">
+              {isAssistantActive || isListening
+                ? 'Voice Assistant Active — speak naturally, click Stop Assistant anytime'
+                : 'Click Live Voice Assistant or Quick Mic to talk with Vayonex'}
             </span>
           </div>
 
-          {/* Audio Wave Bars visualizer */}
-          {(isListening || isSpeaking) && (
-            <div className="flex items-center gap-1 h-6">
-              {[40, 70, 95, 60, 85, 100, 75, 45, 90, 65, 80, 50, 90, 70].map((h, i) => (
-                <div
-                  key={i}
-                  className="w-1 bg-cyan-400 rounded-full animate-pulse"
-                  style={{
-                    height: `${isSpeaking ? h * 0.9 : h * 0.6}%`,
-                    animationDelay: `${i * 0.08}s`,
-                    animationDuration: '0.6s',
-                  }}
-                />
-              ))}
-            </div>
-          )}
+          {/* Always-Active Real-Time Voice Waveform */}
+          <div className="w-full max-w-xl mx-auto">
+            <LiveAudioWaveform
+              mode={
+                (isSpeaking
+                  ? 'speaking'
+                  : isProcessing
+                  ? 'thinking'
+                  : isAssistantActive || isListening
+                  ? 'listening'
+                  : 'idle') as WaveformMode
+              }
+              inputAnalyserRef={waveInputAnalyserRef}
+              outputAnalyserRef={waveOutputAnalyserRef}
+              fallbackLevelRef={waveFallbackLevelRef}
+            />
+          </div>
 
-          {/* Holographic Voice Live Conversation Subtitles (Directly under Arc Reactor) */}
+          {/* Holographic Voice Live Conversation Subtitles */}
           <div className="w-full max-w-xl mx-auto p-4 rounded-xl bg-slate-900/90 border border-cyan-500/40 shadow-[0_0_25px_rgba(0,240,255,0.15)] text-center space-y-2">
             {interimText ? (
               <div className="space-y-1">
@@ -600,7 +636,7 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
             ) : isSpeaking ? (
               <div className="space-y-1">
                 <span className="text-[10px] font-mono-tech text-emerald-400 uppercase tracking-widest block animate-pulse">
-                  🔊 AI GPT IS SPEAKING OUT LOUD...
+                  🔊 VAYONEX IS SPEAKING OUT LOUD...
                 </span>
                 <p className="text-sm font-sans text-slate-100 font-medium">
                   {latestJarvisMsg?.text || 'Transmitting neural audio response...'}
@@ -636,7 +672,7 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
               </div>
             ) : (
               <div className="text-xs font-mono-tech text-slate-400">
-                Awaiting voice command, Sir. Speak naturally or say <code className="text-cyan-300">"AI GPT [command]"</code>. Pure voice mode active.
+                Awaiting voice command, Sir. Speak naturally or say <code className="text-cyan-300">"Vayonex [command]"</code>. Pure voice mode active.
               </div>
             )}
           </div>
@@ -776,7 +812,7 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
                   >
                     <div className="flex items-center justify-between gap-4 mb-1 text-[10px] font-mono-tech">
                       <span className={isUser ? 'text-cyan-400 uppercase font-semibold' : 'text-slate-400 uppercase font-semibold'}>
-                        {isUser ? 'YOU' : 'AI GPT'}
+                        {isUser ? 'YOU' : 'Vayonex'}
                       </span>
                       <div className="flex items-center gap-2">
                         {!isUser && (
@@ -790,7 +826,7 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
                             title="Replay Voice Speech"
                           >
                             <Volume2 className="w-3 h-3" />
-                            <span>Sunen</span>
+                            <span>Listen</span>
                           </button>
                         )}
                         <span className="text-slate-500">
@@ -806,13 +842,13 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
                       </div>
                     )}
 
-                    {/* Grounding Badges & Citations in Main HUD */}
+                    {/* Grounding Badges & Citations (Brand-free) */}
                     {msg.groundingType === 'search' && (
                       <div className="mt-2 pt-1.5 border-t border-blue-500/20 space-y-1">
                         <div className="flex items-center gap-1.5 text-[10px] font-mono-tech text-blue-300">
                           <Search className="w-3 h-3 text-blue-400" />
                           <span className="font-bold uppercase bg-blue-950 px-1.5 py-0.5 rounded border border-blue-500/30">
-                            Google Search Grounded
+                            Web Verified
                           </span>
                         </div>
                         {msg.groundingSources && msg.groundingSources.length > 0 && (
@@ -825,7 +861,7 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
                                 rel="noopener noreferrer"
                                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-900 hover:bg-blue-950 text-cyan-300 border border-blue-500/20 text-[10px] transition-colors"
                               >
-                                <span>{src.title || 'Source'}</span>
+                                <span>{src.title || 'Web Source'}</span>
                                 <ExternalLink className="w-2.5 h-2.5" />
                               </a>
                             ))}
@@ -839,7 +875,7 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
                         <div className="flex items-center gap-1.5 text-[10px] font-mono-tech text-emerald-300">
                           <MapPin className="w-3 h-3 text-emerald-400" />
                           <span className="font-bold uppercase bg-emerald-950 px-1.5 py-0.5 rounded border border-emerald-500/30">
-                            Google Maps Grounded
+                            Location Verified
                           </span>
                         </div>
                         {msg.groundingSources && msg.groundingSources.length > 0 && (
@@ -876,8 +912,8 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
                   <Bot className="w-4 h-4 animate-spin" />
                 </div>
                 <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-cyan-400 text-xs font-mono-tech flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-cyan-400 animate-ping" />
-                  <span>Command process ho raha hai...</span>
+                  <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
+                  <span>Processing your command...</span>
                 </div>
               </div>
             )}
@@ -886,11 +922,11 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
           {/* Text Directive Input */}
           <form onSubmit={handleTextSubmit} className="relative flex items-center">
             <span className="absolute left-3.5 font-hud text-xs text-cyan-400 pointer-events-none">
-              AI GPT &gt;
+              Vayonex &gt;
             </span>
             <input
               type="text"
-              placeholder="Hinglish ya English me likhein (jaise: 'AI GPT light on kar do')..."
+              placeholder="Type a command or question (e.g., 'Turn on all lights' or 'Open Calculator')..."
               value={textInput}
               onChange={(e) => setTextInput(e.target.value)}
               disabled={isProcessing}
@@ -916,47 +952,47 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
           </span>
           <button
             type="button"
-            onClick={() => onQuickLaunchApp ? onQuickLaunchApp('windows') : executeCommand('AI GPT Windows apps kholo')}
-            className="text-[11px] font-mono-tech text-cyan-300 bg-cyan-950/60 hover:bg-cyan-900/80 border border-cyan-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all"
+            onClick={() => onQuickLaunchApp ? onQuickLaunchApp('windows') : executeCommand('Vayonex open Windows apps')}
+            className="text-[11px] font-mono-tech text-cyan-300 bg-cyan-950/60 hover:bg-cyan-900/80 border border-cyan-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all cursor-pointer"
           >
             <Monitor className="w-3 h-3 text-cyan-400" />
             <span>All Windows Apps Hub</span>
           </button>
           <button
             type="button"
-            onClick={() => executeCommand('AI GPT calculator kholo')}
-            className="text-[11px] font-mono-tech text-amber-300 bg-amber-950/40 hover:bg-amber-900/60 border border-amber-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all"
+            onClick={() => executeCommand('Vayonex open Calculator')}
+            className="text-[11px] font-mono-tech text-amber-300 bg-amber-950/40 hover:bg-amber-900/60 border border-amber-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all cursor-pointer"
           >
             <Calculator className="w-3 h-3 text-amber-400" />
             <span>Calculator</span>
           </button>
           <button
             type="button"
-            onClick={() => executeCommand('AI GPT notepad kholo')}
-            className="text-[11px] font-mono-tech text-blue-300 bg-blue-950/40 hover:bg-blue-900/60 border border-blue-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all"
+            onClick={() => executeCommand('Vayonex open Notepad')}
+            className="text-[11px] font-mono-tech text-blue-300 bg-blue-950/40 hover:bg-blue-900/60 border border-blue-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all cursor-pointer"
           >
             <FileText className="w-3 h-3 text-blue-400" />
             <span>Notepad</span>
           </button>
           <button
             type="button"
-            onClick={() => executeCommand('AI GPT Windows settings open karo')}
-            className="text-[11px] font-mono-tech text-cyan-300 bg-cyan-950/40 hover:bg-cyan-900/60 border border-cyan-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all"
+            onClick={() => executeCommand('Vayonex open Windows settings')}
+            className="text-[11px] font-mono-tech text-cyan-300 bg-cyan-950/40 hover:bg-cyan-900/60 border border-cyan-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all cursor-pointer"
           >
             <Settings className="w-3 h-3 text-cyan-400" />
             <span>Settings</span>
           </button>
           <button
             type="button"
-            onClick={() => executeCommand('AI GPT camera chalu karo')}
-            className="text-[11px] font-mono-tech text-emerald-300 bg-emerald-950/40 hover:bg-emerald-900/60 border border-emerald-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all"
+            onClick={() => executeCommand('Vayonex open Camera')}
+            className="text-[11px] font-mono-tech text-emerald-300 bg-emerald-950/40 hover:bg-emerald-900/60 border border-emerald-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all cursor-pointer"
           >
             <Camera className="w-3 h-3 text-emerald-400" />
             <span>Camera</span>
           </button>
         </div>
 
-        {/* Chrome OS Flex, Ads, Analyzer & Brain Intelligence Quick Ribbon */}
+        {/* Core Ecosystem Quick Ribbon */}
         <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-cyan-500/20">
           <span className="text-[11px] font-mono-tech text-cyan-400 uppercase font-semibold flex items-center gap-1.5">
             <Globe className="w-3.5 h-3.5" />
@@ -964,49 +1000,49 @@ export const VoiceCore: React.FC<VoiceCoreProps> = ({
           </span>
           <button
             type="button"
-            onClick={() => onQuickLaunchApp ? onQuickLaunchApp('chromeos') : executeCommand('AI GPT Chrome OS Flex apps dikhao')}
-            className="text-[11px] font-mono-tech text-cyan-300 bg-cyan-950/60 hover:bg-cyan-900/80 border border-cyan-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all"
+            onClick={() => onQuickLaunchApp ? onQuickLaunchApp('chromeos') : executeCommand('Vayonex open Cloud OS Suite')}
+            className="text-[11px] font-mono-tech text-cyan-300 bg-cyan-950/60 hover:bg-cyan-900/80 border border-cyan-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all cursor-pointer"
           >
             <Globe className="w-3 h-3 text-cyan-400" />
-            <span>Chrome OS Flex (20 Apps)</span>
+            <span>Cloud OS Suite (20 Apps)</span>
           </button>
           <button
             type="button"
-            onClick={() => onQuickLaunchApp ? onQuickLaunchApp('chromeos', 'analyze') : executeCommand('AI GPT video link analyze karo')}
-            className="text-[11px] font-mono-tech text-purple-300 bg-purple-950/50 hover:bg-purple-900/70 border border-purple-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all"
+            onClick={() => onQuickLaunchApp ? onQuickLaunchApp('chromeos', 'analyze') : executeCommand('Vayonex analyze video link')}
+            className="text-[11px] font-mono-tech text-purple-300 bg-purple-950/50 hover:bg-purple-900/70 border border-purple-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all cursor-pointer"
           >
             <Sparkles className="w-3 h-3 text-purple-400" />
-            <span>Video & Channel AI Analyzer</span>
+            <span>Video & Channel Analyzer</span>
           </button>
           <button
             type="button"
-            onClick={() => onQuickLaunchApp ? onQuickLaunchApp('chromeos') : executeCommand('AI GPT Google ads kholo')}
-            className="text-[11px] font-mono-tech text-amber-300 bg-amber-950/50 hover:bg-amber-900/70 border border-amber-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all"
+            onClick={() => onQuickLaunchApp ? onQuickLaunchApp('chromeos') : executeCommand('Vayonex open Campaign Manager')}
+            className="text-[11px] font-mono-tech text-amber-300 bg-amber-950/50 hover:bg-amber-900/70 border border-amber-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all cursor-pointer"
           >
             <Zap className="w-3 h-3 text-amber-400" />
-            <span>Google Ads & Manager</span>
+            <span>Campaign Manager</span>
           </button>
           <button
             type="button"
-            onClick={() => onQuickLaunchApp ? onQuickLaunchApp('diagnostics') : executeCommand('AI GPT system diagnostics brain dikhao')}
-            className="text-[11px] font-mono-tech text-emerald-300 bg-emerald-950/50 hover:bg-emerald-900/70 border border-emerald-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all"
+            onClick={() => onQuickLaunchApp ? onQuickLaunchApp('diagnostics') : executeCommand('Vayonex show system diagnostics')}
+            className="text-[11px] font-mono-tech text-emerald-300 bg-emerald-950/50 hover:bg-emerald-900/70 border border-emerald-500/40 px-2.5 py-1 rounded flex items-center gap-1 transition-all cursor-pointer"
           >
             <Activity className="w-3 h-3 text-emerald-400" />
-            <span>Artificial Brain & Diagnostics</span>
+            <span>Brain & Diagnostics</span>
           </button>
         </div>
 
-        {/* Hinglish Directives */}
+        {/* Quick Voice & Command Presets */}
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <span className="text-[11px] font-mono-tech text-cyan-400 uppercase font-semibold">
-            Hinglish Commands:
+            Quick Commands:
           </span>
-          {hinglishCommands.map((cmd, i) => (
+          {quickCommands.map((cmd, i) => (
             <button
               key={i}
               type="button"
               onClick={() => executeCommand(cmd)}
-              className="text-[11px] font-mono-tech text-cyan-300 bg-cyan-950/40 hover:bg-cyan-900/60 border border-cyan-500/30 px-2.5 py-1 rounded transition-colors"
+              className="text-[11px] font-mono-tech text-cyan-300 bg-cyan-950/40 hover:bg-cyan-900/60 border border-cyan-500/30 px-2.5 py-1 rounded transition-colors cursor-pointer"
             >
               "{cmd}"
             </button>

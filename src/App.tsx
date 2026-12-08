@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, memo } from 'react';
 import {
   Cpu,
   Home,
@@ -86,12 +86,51 @@ const initialSmartHomeState: SmartHomeState = {
   },
 };
 
+// Isolated clock component so the 1-second tick NEVER re-renders the entire application
+const TacticalClock = memo(() => {
+  const [currentTime, setCurrentTime] = useState<string>('');
+
+  useEffect(() => {
+    const updateTime = () => {
+      const now = new Date();
+      setCurrentTime(
+        now.toLocaleDateString(undefined, {
+          weekday: 'short',
+          month: 'short',
+          day: 'numeric',
+          year: 'numeric',
+        }) +
+          ' // ' +
+          now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+      );
+    };
+    updateTime();
+    const interval = setInterval(updateTime, 1000);
+    return () => clearInterval(interval);
+  }, []);
+
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        audioFx.playClick();
+      }}
+      className="flex items-center gap-2 text-cyan-400 hover:text-cyan-300 bg-slate-900/40 hover:bg-slate-900/80 px-2 py-1 rounded border border-cyan-500/20 transition-all cursor-pointer"
+      title="Current date and time"
+    >
+      <Clock className="w-4 h-4 text-cyan-500" />
+      <span>{currentTime || 'CALIBRATING CLOCK...'}</span>
+    </button>
+  );
+});
+
+TacticalClock.displayName = 'TacticalClock';
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppHubTab>('hud');
   const [smartHomeState, setSmartHomeState] = useState<SmartHomeState>(initialSmartHomeState);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [userProfile, setUserProfile] = useState<{ displayName?: string | null; email?: string | null } | null>(null);
-  const [currentTime, setCurrentTime] = useState<string>('');
   const [lastActionSummary, setLastActionSummary] = useState<string>('System online. All sensors calibrated.');
 
   // Pre-fill query for satellite hubs if launched via voice
@@ -103,28 +142,10 @@ export default function App() {
     {
       id: 'msg_1',
       sender: 'jarvis',
-      text: 'Good day, Sir! AIGPT online hai aur Live Google Search se connected hai. Smart home, Calendar, Gmail aur aapka har sawaal live Google par check hoga. Bataiye, kya hukum hai?',
+      text: 'Good day, Sir. Vayonex is online with Deep Research and real-time web verification active. How may I assist you?',
       timestamp: new Date(),
     },
   ]);
-
-  // Real-time tactical clock (with full year 2026)
-  useEffect(() => {
-    const updateTime = () => {
-      const now = new Date();
-      setCurrentTime(
-        now.toLocaleDateString(undefined, {
-          weekday: 'short',
-          month: 'short',
-          day: 'numeric',
-          year: 'numeric',
-        }) + ' // ' + now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-      );
-    };
-    updateTime();
-    const interval = setInterval(updateTime, 1000);
-    return () => clearInterval(interval);
-  }, []);
 
   // Initialize Firebase Auth listener
   useEffect(() => {
@@ -161,7 +182,7 @@ export default function App() {
 
     // Helper to format search results and responses as concise, conversational speech for Text-To-Speech
     const formatAsConversationalSpeech = (rawText: string): string => {
-      if (!rawText) return 'Ji Sir, real-time search telemetry synchronize ho chuki hai.';
+      if (!rawText) return 'Sir, real-time research telemetry has been synchronized.';
 
       let cleaned = rawText
         // Remove citations like [1], [2], [1, 2], [source: ...]
@@ -316,19 +337,59 @@ export default function App() {
               setHubSearchQuery(query);
             }
             const lowerApp = (appName || '').toLowerCase();
-            const windowsApps = ['windows', 'calculator', 'calc', 'notepad', 'notes', 'settings', 'camera', 'terminal', 'paint', 'explorer', 'spotify', 'whatsapp'];
-            
+            const windowsApps = [
+              'windows',
+              'calculator',
+              'calc',
+              'notepad',
+              'notes',
+              'settings',
+              'display-settings',
+              'network-settings',
+              'bluetooth-settings',
+              'sound-settings',
+              'windows-update',
+              'camera',
+              'terminal',
+              'paint',
+              'explorer',
+              'clock',
+              'photos',
+              'snipping',
+              'store',
+              'vscode',
+              'edge',
+              'system-info',
+              'xbox',
+              'spotify',
+              'whatsapp',
+            ];
+
             if (windowsApps.includes(lowerApp)) {
               setActiveTab('windows');
               const uriMap: Record<string, string> = {
-                calculator: 'calc:',
-                calc: 'calc:',
+                calculator: 'calculator:',
+                calc: 'calculator:',
                 notepad: 'notepad:',
                 notes: 'notepad:',
                 settings: 'ms-settings:',
+                'display-settings': 'ms-settings:display',
+                'network-settings': 'ms-settings:network-wifi',
+                'bluetooth-settings': 'ms-settings:bluetooth',
+                'sound-settings': 'ms-settings:sound',
+                'windows-update': 'ms-settings:windowsupdate',
                 camera: 'microsoft.windows.camera:',
-                terminal: 'cmd:',
+                terminal: 'wt:',
                 paint: 'ms-paint:',
+                explorer: 'search-ms:',
+                clock: 'ms-clock:',
+                photos: 'ms-photos:',
+                snipping: 'ms-screenclip:',
+                store: 'ms-windows-store:',
+                vscode: 'vscode:',
+                edge: 'microsoft-edge:',
+                'system-info': 'ms-settings:about',
+                xbox: 'xbox:',
                 spotify: 'spotify:',
                 whatsapp: 'whatsapp:',
               };
@@ -363,11 +424,6 @@ export default function App() {
               }));
             } else if (appName === 'chrome') {
               setActiveTab('chrome');
-              if (query && query.startsWith('http')) {
-                window.open(query, '_blank', 'noopener,noreferrer');
-              }
-            } else if (lowerApp === 'aichat' || lowerApp === 'chat') {
-              setActiveTab('aichat');
             } else if (lowerApp === 'aichat' || lowerApp === 'chat') {
               setActiveTab('aichat');
             } else if (appName === 'gemini') {
@@ -378,18 +434,19 @@ export default function App() {
               setActiveTab('mail');
             } else if (appName === 'calendar') {
               setActiveTab('calendar');
+            } else if (appName === 'smarthome') {
+              setActiveTab('smarthome');
             }
-            else if (appName === 'smarthome') setActiveTab('smarthome');
           } else if (name === 'manageCalendar') {
-            executedAction = 'Accessed Google Calendar Agenda';
+            executedAction = 'Accessed Calendar Schedule';
             setActiveTab('calendar');
           } else if (name === 'manageMail') {
-            executedAction = 'Accessed Gmail Communications';
+            executedAction = 'Accessed Mail Communications';
             setActiveTab('mail');
           } else if (name === 'setQuietMode') {
             const { active } = args;
             voiceService.setQuietMode(Boolean(active));
-            executedAction = active ? 'Sleep Mode Activated (AIGPT Quiet)' : 'AIGPT Awakened (Voice Active)';
+            executedAction = active ? 'Sleep Mode Activated (Vayonex Quiet)' : 'Vayonex Awakened (Voice Active)';
             if (active) {
               audioFx.playClick();
             } else {
@@ -462,27 +519,36 @@ export default function App() {
   };
 
   const handleVoiceHint = async (cmd: string) => {
-    const reply = await processJarvisCommand(cmd);
-    if (reply) {
-      voiceService.speak(reply).catch(console.warn);
+    await processJarvisCommand(cmd);
+  };
+
+  // Immediately prime audio output inside the user click gesture so Live Voice activates & speaks without extra taps
+  const handleOpenLiveVoice = () => {
+    audioFx.playActivation();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.resume();
+        window.speechSynthesis.getVoices();
+      } catch {}
     }
+    setIsLiveVoiceOpen(true);
   };
 
   const navTabs: { id: AppHubTab; label: string; icon: any; badge?: string }[] = [
     { id: 'hud', label: 'Command HUD', icon: Zap },
     { id: 'aichat', label: 'AI Chat', icon: MessageSquare },
-    { id: 'diagnostics', label: 'Brain & Diagnostics', icon: Activity, badge: 'Artificial Brain' },
-    { id: 'chromeos', label: 'Chrome OS Flex', icon: Globe, badge: '20 Apps + Analyzer' },
-    { id: 'live-voice', label: 'Gemini 3.8 Live Voice', icon: Radio, badge: 'Live API' },
-    { id: 'windows', label: 'Windows Apps', icon: Monitor, badge: 'All Apps' },
-    { id: 'smarthome', label: 'Stark Home & Lab', icon: Home, badge: `${smartHomeState.lights.filter((l) => l.isOn).length} On` },
-    { id: 'calendar', label: 'Google Calendar', icon: Calendar },
-    { id: 'mail', label: 'Gmail Relay', icon: Mail },
-    { id: 'google', label: 'Google', icon: Search },
+    { id: 'diagnostics', label: 'Brain & Diagnostics', icon: Activity, badge: 'Neural Monitor' },
+    { id: 'chromeos', label: 'Cloud OS Suite', icon: Globe, badge: '20 Apps + Analyzer' },
+    { id: 'live-voice', label: 'Live Voice', icon: Radio, badge: 'Real-Time' },
+    { id: 'windows', label: 'Windows Apps', icon: Monitor, badge: 'Full Access' },
+    { id: 'smarthome', label: 'Smart Home & Lab', icon: Home, badge: `${smartHomeState.lights.filter((l) => l.isOn).length} On` },
+    { id: 'calendar', label: 'Calendar', icon: Calendar },
+    { id: 'mail', label: 'Mail Relay', icon: Mail },
+    { id: 'google', label: 'Web Search', icon: Search },
     { id: 'youtube', label: 'YouTube', icon: Youtube },
-    { id: 'gemini', label: 'Gemini Core', icon: Cpu, badge: 'Grounding AI' },
-    { id: 'chrome', label: 'Chrome', icon: Globe },
-    { id: 'facebook', label: 'Facebook', icon: Share2 },
+    { id: 'gemini', label: 'Neural Core', icon: Cpu, badge: 'AI Engine' },
+    { id: 'chrome', label: 'Web Browser', icon: Globe },
+    { id: 'facebook', label: 'Social Radar', icon: Share2 },
   ];
 
   return (
@@ -491,52 +557,38 @@ export default function App() {
       <div className="absolute inset-0 hud-grid pointer-events-none opacity-40" />
 
       {/* Top Holographic Navigation Bar */}
-      <header className="relative z-20 border-b border-cyan-500/30 bg-slate-950/80 backdrop-blur-md px-4 py-3">
+      <header className="relative z-20 border-b border-cyan-500/30 bg-slate-950/90 px-4 py-3">
         <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4">
-          {/* Logo & System Title (Clickable with Reactor Sound & Voice Confirmation) */}
+          {/* Logo & System Title */}
           <button
             type="button"
             onClick={() => {
               audioFx.playReactorPulse();
-              voiceService.speak("AIGPT Mark 85 core online, Sir. Live Google Search active.");
               setActiveTab('hud');
             }}
             className="flex items-center gap-3 text-left hover:opacity-95 transition-all cursor-pointer group active:scale-95"
-            title="Click AIGPT Logo to return to Command HUD"
+            title="Return to Command HUD"
           >
-            <div className="relative flex items-center justify-center w-10 h-10 rounded-lg bg-cyan-950/80 border border-cyan-400/50 shadow-[0_0_15px_rgba(0,240,255,0.3)] group-hover:border-cyan-300 group-hover:shadow-[0_0_25px_rgba(0,240,255,0.6)] transition-all">
-              <Zap className="w-5 h-5 text-cyan-400 animate-pulse group-hover:scale-110 transition-transform" />
-              <div className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-cyan-400 animate-ping" />
+            <div className="relative flex items-center justify-center w-10 h-10 rounded-lg bg-cyan-950/80 border border-cyan-400/50 shadow-[0_0_15px_rgba(0,240,255,0.3)] group-hover:border-cyan-300 transition-all">
+              <Zap className="w-5 h-5 text-cyan-400 group-hover:scale-110 transition-transform" />
+              <div className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-cyan-400" />
             </div>
             <div>
               <div className="font-hud text-lg font-bold tracking-wider text-cyan-300 flex items-center gap-2 group-hover:text-cyan-200 transition-colors">
-                <span>AIGPT</span>
+                <span>Vayonex</span>
                 <span className="text-[10px] font-mono-tech px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 group-hover:bg-cyan-500/40">
-                  LIVE GOOGLE
+                  DEEP RESEARCH
                 </span>
               </div>
               <div className="text-[10px] font-mono-tech text-cyan-500/80 tracking-widest uppercase group-hover:text-cyan-400">
-                STARK INDUSTRIES // TACTICAL VOICE ASSISTANT
+                VAYONEX INTELLIGENCE // TACTICAL VOICE ASSISTANT
               </div>
             </div>
           </button>
 
-          {/* Center Tactical Readouts (Clickable) */}
+          {/* Center Tactical Readouts */}
           <div className="hidden md:flex items-center gap-6 text-xs font-mono-tech">
-            <button
-              type="button"
-              onClick={() => {
-                audioFx.playClick();
-                const now = new Date();
-                const timeMsg = `Sir, abhi samay hai ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}, aur aaj ki tareekh ${now.toLocaleDateString([], { month: 'long', day: 'numeric', year: 'numeric' })} hai.`;
-                voiceService.speak(timeMsg);
-              }}
-              className="flex items-center gap-2 text-cyan-400 hover:text-cyan-300 bg-slate-900/40 hover:bg-slate-900/80 px-2 py-1 rounded border border-cyan-500/20 transition-all cursor-pointer"
-              title="Click to announce current time & date"
-            >
-              <Clock className="w-4 h-4 text-cyan-500" />
-              <span>{currentTime || 'CALIBRATING CLOCK...'}</span>
-            </button>
+            <TacticalClock />
             <button
               type="button"
               onClick={() => {
@@ -544,7 +596,7 @@ export default function App() {
                 setActiveTab('diagnostics');
               }}
               className="flex items-center gap-2 text-slate-300 hover:text-cyan-300 bg-slate-900/40 hover:bg-slate-900/80 px-2 py-1 rounded border border-cyan-500/20 transition-all cursor-pointer"
-              title="Click to open Artificial Brain Diagnostics"
+              title="Open System Diagnostics"
             >
               <Activity className="w-4 h-4 text-emerald-400" />
               <span>REACTOR: <strong className="text-cyan-300">99.4 MW</strong></span>
@@ -572,11 +624,11 @@ export default function App() {
             {isAuthenticated && userProfile ? (
               <div className="flex items-center gap-2.5 px-3 py-1.5 rounded-lg bg-slate-900 border border-cyan-500/30 text-xs font-mono-tech">
                 <div className="w-6 h-6 rounded-full bg-cyan-500/30 border border-cyan-400 text-cyan-300 flex items-center justify-center font-bold">
-                  {userProfile.displayName ? userProfile.displayName[0] : 'S'}
+                  {userProfile.displayName ? userProfile.displayName[0] : 'U'}
                 </div>
                 <div className="hidden sm:block text-left">
                   <div className="text-slate-200 font-semibold truncate max-w-[120px]">
-                    {userProfile.displayName || 'Stark User'}
+                    {userProfile.displayName || 'User Profile'}
                   </div>
                   <div className="text-[10px] text-cyan-400/80 truncate max-w-[140px]">
                     {userProfile.email}
@@ -585,7 +637,7 @@ export default function App() {
                 <button
                   onClick={handleLogout}
                   className="p-1 text-slate-400 hover:text-red-400 transition-colors ml-1"
-                  title="Sign out of Google Workspace"
+                  title="Sign out"
                 >
                   <LogOut className="w-3.5 h-3.5" />
                 </button>
@@ -625,10 +677,10 @@ export default function App() {
               <button
                 key={tab.id}
                 onClick={() => {
-                  audioFx.playClick();
                   if (tab.id === 'live-voice') {
-                    setIsLiveVoiceOpen(true);
+                    handleOpenLiveVoice();
                   } else {
+                    audioFx.playClick();
                     setActiveTab(tab.id);
                   }
                 }}
@@ -665,7 +717,7 @@ export default function App() {
             onProcessCommand={processJarvisCommand}
             messages={messages}
             lastActionSummary={lastActionSummary}
-            onOpenLiveVoice={() => setIsLiveVoiceOpen(true)}
+            onOpenLiveVoice={handleOpenLiveVoice}
             onQuickLaunchApp={(app, q) => {
               if (q) setHubSearchQuery(q);
               setActiveTab(app as any);
@@ -674,11 +726,7 @@ export default function App() {
         )}
 
         {activeTab === 'aichat' && (
-          <AiChatHub />
-        )}
-
-        {activeTab === 'aichat' && (
-          <AiChatHub />
+          <AiChatHub onOpenLiveVoice={handleOpenLiveVoice} />
         )}
 
         {activeTab === 'diagnostics' && (
@@ -754,7 +802,7 @@ export default function App() {
         {activeTab === 'gemini' && (
           <GeminiHub
             onVoiceCommandHint={handleVoiceHint}
-            onOpenLiveVoice={() => setIsLiveVoiceOpen(true)}
+            onOpenLiveVoice={handleOpenLiveVoice}
           />
         )}
 
@@ -775,7 +823,7 @@ export default function App() {
       <NotificationToast onOpenApp={() => setActiveTab('chromeos')} />
 
       {/* Footer Status Bar */}
-      <footer className="relative z-10 border-t border-cyan-500/20 bg-slate-950/80 px-4 py-2.5 text-xs font-mono-tech text-slate-500 flex flex-wrap items-center justify-between gap-2">
+      <footer className="relative z-10 border-t border-cyan-500/20 bg-slate-950/90 px-4 py-2.5 text-xs font-mono-tech text-slate-500 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-3">
           <button
             type="button"
@@ -784,23 +832,22 @@ export default function App() {
               setActiveTab('hud');
             }}
             className="flex items-center gap-1.5 text-cyan-400 hover:text-cyan-300 transition-colors cursor-pointer"
-            title="Click to jump to Command HUD"
+            title="Jump to Command HUD"
           >
-            <span className="w-2 h-2 rounded-full bg-cyan-400 animate-ping" />
-            <span>AIGPT VOCAL RECOGNITION: ACTIVE</span>
+            <span className="w-2 h-2 rounded-full bg-cyan-400" />
+            <span>VAYONEX VOICE RECOGNITION: ACTIVE</span>
           </button>
           <span className="hidden sm:inline text-slate-600">|</span>
           <button
             type="button"
             onClick={() => {
               audioFx.playClick();
-              voiceService.speak("Stark Industries global intelligence grid is operating at 100% nominal capacity.");
               setActiveTab('diagnostics');
             }}
             className="hidden sm:inline hover:text-cyan-400 transition-colors cursor-pointer text-left"
-            title="Click to inspect Artificial Brain & Diagnostics Grid"
+            title="Inspect System Diagnostics"
           >
-            STARK INDUSTRIES INTELLIGENCE GRID
+            VAYONEX INTELLIGENCE GRID
           </button>
         </div>
         <div className="flex items-center gap-4 text-cyan-500/80">
@@ -813,7 +860,7 @@ export default function App() {
               }}
               className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-red-950/50 hover:bg-red-900/50 text-red-300 border border-red-500/30 transition-colors cursor-pointer"
             >
-              <span className="w-1.5 h-1.5 rounded-full bg-red-400 animate-ping" />
+              <span className="w-1.5 h-1.5 rounded-full bg-red-400" />
               <span className="truncate max-w-[200px]">NOW PLAYING: {smartHomeState.audioSystem.trackTitle}</span>
             </button>
           )}
@@ -824,7 +871,7 @@ export default function App() {
               setActiveTab('smarthome');
             }}
             className="hover:text-cyan-300 transition-colors cursor-pointer"
-            title="Click to manage Stark Tower Protocols & Smart Home"
+            title="Manage Smart Home Protocols"
           >
             PROTOCOL: <strong className="text-cyan-300">{smartHomeState.protocol.toUpperCase()}</strong>
           </button>
@@ -835,9 +882,9 @@ export default function App() {
               setActiveTab('gemini');
             }}
             className="hover:text-cyan-300 transition-colors cursor-pointer"
-            title="Click to open Gemini Neural Engine"
+            title="Open Neural Core"
           >
-            VOICE ENGINE: <strong className="text-cyan-300">GEMINI 3.8 FLASH LITE TTS</strong>
+            VOICE ENGINE: <strong className="text-cyan-300">VAYONEX NEURAL VOICE</strong>
           </button>
         </div>
       </footer>

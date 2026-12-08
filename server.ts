@@ -27,9 +27,378 @@ const ai = new GoogleGenAI({
   },
 });
 
-// Dedicated Multi-Turn Streaming AI Chat Endpoint (SSE) with Live Google Search
+// Dedicated v1beta clients for Live API (BidiGenerateContent) and TTS (speechMetadata/speechConfig)
+const liveAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+const ttsAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+// Normalize multi-turn history so Gemini always receives valid alternating user/model turns
+function normalizeConversationContents(
+  history: any,
+  latestUserMessage: string,
+  maxHistoryItems: number = 16
+): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
+  const normalized: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+
+  if (Array.isArray(history)) {
+    const recent = history.slice(-maxHistoryItems);
+    for (const item of recent) {
+      const role = item?.role === 'user' || item?.role === 'model' ? item.role : null;
+      const text = typeof item?.text === 'string' ? item.text.trim() : '';
+      if (!role || !text) continue;
+
+      // Conversation must start with a 'user' turn
+      if (normalized.length === 0 && role !== 'user') continue;
+
+      const prev = normalized[normalized.length - 1];
+      if (prev && prev.role === role) {
+        prev.parts[0].text = `${prev.parts[0].text}\n\n${text}`;
+      } else {
+        normalized.push({ role, parts: [{ text }] });
+      }
+    }
+  }
+
+  const cleanLatest = latestUserMessage.trim();
+  const lastTurn = normalized[normalized.length - 1];
+  if (lastTurn && lastTurn.role === 'user') {
+    lastTurn.parts[0].text = `${lastTurn.parts[0].text}\n\n${cleanLatest}`;
+  } else {
+    normalized.push({ role: 'user', parts: [{ text: cleanLatest }] });
+  }
+
+  return normalized;
+}
+
+const GROQ_CHAT_COMPLETIONS_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const GROQ_FALLBACK_MODELS = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
+
+// Smart quota cooldown registry to prevent cascading 429 retries and console error spam
+const QUOTA_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
+let searchGroundingQuotaCooldownUntil = 0;
+const modelQuotaCooldownUntil: Record<string, number> = {};
+
+function isQuotaOrRateLimitError(err: any): boolean {
+  const raw = `${err?.status || ''} ${err?.code || ''} ${err?.message || ''} ${typeof err === 'string' ? err : ''}`;
+  return /429|RESOURCE_EXHAUSTED|Too Many Requests|quota|rate[- ]?limit/i.test(raw);
+}
+
+function isSearchGroundingAvailable(): boolean {
+  return Date.now() >= searchGroundingQuotaCooldownUntil;
+}
+
+function isModelAvailable(model: string): boolean {
+  return Date.now() >= (modelQuotaCooldownUntil[model] || 0);
+}
+
+function extractCleanErrorMessage(err: any): string {
+  const raw = String(err?.message || err || '').trim();
+  if (!raw) return 'The AI service is temporarily unavailable. Please try again shortly.';
+  if (/503|UNAVAILABLE|Service Unavailable|high demand/i.test(raw)) {
+    return 'The AI model is experiencing temporary high demand. Please retry in a moment.';
+  }
+  if (/429|RESOURCE_EXHAUSTED|Too Many Requests|quota/i.test(raw)) {
+    return 'API quota is temporarily exhausted. Please wait a moment or check your billing-enabled key in Settings > Secrets.';
+  }
+  if (/403|PERMISSION_DENIED|API_KEY_INVALID/i.test(raw)) {
+    return 'API key authentication failed. Please check your key in Settings > Secrets.';
+  }
+  return raw.length > 180 ? `${raw.slice(0, 177)}...` : raw;
+}
+
+function recordGeminiFailure(scope: string, model: string, withSearch: boolean, err: any): boolean {
+  const isQuota = isQuotaOrRateLimitError(err);
+  if (isQuota) {
+    if (withSearch) {
+      searchGroundingQuotaCooldownUntil = Date.now() + QUOTA_COOLDOWN_MS;
+      console.log(`[${scope}] Live search quota reached on ${model}; cooling down search grounding for 5m and failing over cleanly.`);
+    } else {
+      modelQuotaCooldownUntil[model] = Date.now() + QUOTA_COOLDOWN_MS;
+      console.log(`[${scope}] Model quota reached on ${model}; cooling down for 5m and failing over cleanly.`);
+    }
+    return true;
+  }
+  const raw = String(err?.message || err || '');
+  if (/503|UNAVAILABLE|Service Unavailable|high demand/i.test(raw)) {
+    modelQuotaCooldownUntil[model] = Date.now() + 90_000;
+    console.log(`[${scope}] ${model} experiencing 503 high demand; cooling down for 90s and failing over cleanly.`);
+    return false;
+  }
+  console.log(`[${scope}] Attempt ${model} (search=${withSearch}) skipped: ${extractCleanErrorMessage(err)}`);
+  return false;
+}
+
+// Real upstream backup using gemini-4-live whenever standard text models return transient 503/429 errors
+async function streamViaLiveModelBackup(options: {
+  systemInstruction: string;
+  contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+  onDelta?: (delta: string) => void;
+  timeoutMs?: number;
+}): Promise<string> {
+  const timeoutMs = options.timeoutMs ?? 12000;
+  return new Promise<string>((resolve) => {
+    let settled = false;
+    let session: any = null;
+    let setupDone = false;
+    let sent = false;
+    let acc = '';
+
+    const finish = (result: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (session) {
+        try {
+          session.close();
+        } catch (_) {}
+        session = null;
+      }
+      resolve(result.trim());
+    };
+
+    const timer = setTimeout(() => finish(acc), timeoutMs);
+
+    const turns = options.contents.slice(-8).map((t) => ({
+      role: t.role,
+      parts: [{ text: (t.parts || []).map((p) => p?.text || '').join('\n').slice(0, 4000) }],
+    }));
+
+    const sendOnce = () => {
+      if (settled || sent || !setupDone || !session) return;
+      sent = true;
+      try {
+        session.sendClientContent({ turns, turnComplete: true });
+      } catch {
+        finish(acc);
+      }
+    };
+
+    liveAi.live
+      .connect({
+        model: 'gemini-4-live',
+        config: {
+          responseModalities: [Modality.AUDIO],
+          outputAudioTranscription: {},
+          systemInstruction: options.systemInstruction.slice(0, 4500),
+        },
+        callbacks: {
+          onmessage: (message: LiveServerMessage) => {
+            if (settled) return;
+            if ((message as any).setupComplete) {
+              setupDone = true;
+              sendOnce();
+            }
+            const sc = message.serverContent as any;
+            const outText = sc?.outputTranscription?.text;
+            if (typeof outText === 'string' && outText.length > 0) {
+              acc += outText;
+              options.onDelta?.(outText);
+            }
+            if (sc?.turnComplete) {
+              finish(acc);
+            }
+          },
+          onerror: () => finish(acc),
+          onclose: () => finish(acc),
+        },
+      })
+      .then((liveSession) => {
+        if (settled) {
+          try {
+            liveSession.close();
+          } catch (_) {}
+          return;
+        }
+        session = liveSession;
+        sendOnce();
+      })
+      .catch(() => finish(acc));
+  });
+}
+
+function toGroqMessages(
+  systemInstruction: string,
+  contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>
+): Array<{ role: 'system' | 'user' | 'assistant'; content: string }> {
+  const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+    { role: 'system', content: systemInstruction.slice(0, 6000) },
+  ];
+  for (const turn of contents.slice(-16)) {
+    const text = (turn.parts || [])
+      .map((p) => (typeof p?.text === 'string' ? p.text : ''))
+      .join('\n')
+      .trim()
+      .slice(0, 8000);
+    if (!text) continue;
+    messages.push({
+      role: turn.role === 'model' ? 'assistant' : 'user',
+      content: text,
+    });
+  }
+  return messages;
+}
+
+async function streamGroqCompletion(options: {
+  systemInstruction: string;
+  contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+  onDelta: (delta: string) => void;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  temperature?: number;
+  models?: string[];
+  maxTokens?: number;
+}): Promise<string> {
+  const groqApiKey = process.env.GROQ_API_KEY?.trim();
+  if (!groqApiKey) return '';
+
+  const messages = toGroqMessages(options.systemInstruction, options.contents);
+  const timeoutMs = options.timeoutMs ?? 15000;
+  const modelsToTry = options.models && options.models.length > 0 ? options.models : GROQ_FALLBACK_MODELS;
+
+  for (const model of modelsToTry) {
+    if (options.signal?.aborted) return '';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onParentAbort = () => controller.abort();
+    options.signal?.addEventListener('abort', onParentAbort, { once: true });
+
+    try {
+      const response = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${groqApiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          messages,
+          temperature: options.temperature ?? 0.25,
+          ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
+          stream: true,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok || !response.body) {
+        clearTimeout(timer);
+        options.signal?.removeEventListener('abort', onParentAbort);
+        continue;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let fullText = '';
+
+      while (true) {
+        if (options.signal?.aborted) break;
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let nlIdx: number;
+        while ((nlIdx = buffer.indexOf('\n')) !== -1) {
+          const rawLine = buffer.slice(0, nlIdx).trim();
+          buffer = buffer.slice(nlIdx + 1);
+          if (!rawLine || !rawLine.startsWith('data:')) continue;
+          const payload = rawLine.slice(5).trim();
+          if (payload === '[DONE]') continue;
+          try {
+            const parsed = JSON.parse(payload);
+            const delta = parsed?.choices?.[0]?.delta?.content;
+            if (typeof delta === 'string' && delta.length > 0) {
+              fullText += delta;
+              options.onDelta(delta);
+            }
+          } catch {
+            // Ignore partial SSE JSON lines
+          }
+        }
+      }
+
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onParentAbort);
+      if (fullText.trim()) return fullText;
+    } catch (err: any) {
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onParentAbort);
+      console.warn(`[Groq Failover] Stream attempt (${model}) failed:`, err?.message || 'request error');
+    }
+  }
+  return '';
+}
+
+async function generateGroqCompletion(options: {
+  systemInstruction: string;
+  contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+  timeoutMs?: number;
+  temperature?: number;
+}): Promise<string> {
+  const groqApiKey = process.env.GROQ_API_KEY?.trim();
+  if (!groqApiKey) return '';
+
+  const messages = toGroqMessages(options.systemInstruction, options.contents);
+  const timeoutMs = options.timeoutMs ?? 12000;
+
+  for (const model of GROQ_FALLBACK_MODELS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${groqApiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          messages,
+          temperature: options.temperature ?? 0.25,
+          stream: false,
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!response.ok) continue;
+      const data: any = await response.json();
+      const text = data?.choices?.[0]?.message?.content;
+      if (typeof text === 'string' && text.trim()) {
+        return text.trim();
+      }
+    } catch (err: any) {
+      clearTimeout(timer);
+      console.warn(`[Groq Failover] Completion attempt (${model}) failed:`, err?.message || 'request error');
+    }
+  }
+  return '';
+}
+
+// Dedicated Multi-Turn Streaming AI Chat Endpoint (SSE) with Deep Research, Live Web Search & Language Matching
 app.post('/api/gemini/chat-stream', async (req, res) => {
-  const { message, history = [], useSearch = true, speedMode = 'balanced' } = req.body;
+  const {
+    message,
+    history = [],
+    useSearch = true,
+    deepResearch = true,
+    languageMode = 'auto',
+    speedMode = 'balanced',
+  } = req.body;
 
   if (!message || typeof message !== 'string' || !message.trim()) {
     return res.status(400).json({ error: 'Message is required' });
@@ -40,84 +409,153 @@ app.post('/api/gemini/chat-stream', async (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
 
-  const sendEvent = (payload: Record<string, any>) => {
+  let clientClosed = false;
+  res.on('close', () => {
     if (!res.writableEnded) {
+      clientClosed = true;
+    }
+  });
+
+  const sendEvent = (payload: Record<string, any>) => {
+    if (!res.writableEnded && !clientClosed) {
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
     }
   };
 
   const currentNow = new Date();
-  const chatSystemInstruction = `You are AIGPT, a brilliant, helpful, and friendly AI assistant connected directly to Live Google Search.
+  const normalizedLang = typeof languageMode === 'string' ? languageMode.toLowerCase() : 'auto';
+  const languageDirective =
+    normalizedLang === 'english'
+      ? '- MANDATORY ENGLISH MODE: You MUST respond strictly in clear, fluent, professional English. Do NOT mix Hindi or Hinglish words.'
+      : normalizedLang === 'hinglish'
+      ? '- HINGLISH MODE: Respond in clear, natural Hinglish (Hindi written in Roman script mixed with clear English technical terms).'
+      : normalizedLang === 'hindi'
+      ? '- HINDI MODE: Respond in clear, accurate Hindi (Devanagari script).'
+      : `- STRICT AUTO LANGUAGE MATCHING: Detect the exact language of the user's latest message on EVERY turn.
+  * If the user writes in English, you MUST reply strictly in pure, fluent English (do NOT use Hinglish or Hindi words).
+  * If the user writes in Hinglish (Romanized Hindi + English), reply in natural Hinglish.
+  * If the user writes in Hindi (Devanagari) or any other language (Marathi, Tamil, Bengali, Spanish, French, etc.), reply fluently in that exact same language.`;
+
+  const researchDirective = deepResearch
+    ? `DEEP RESEARCH & VERIFIED ACCURACY PROTOCOL (ALWAYS ACTIVE):
+- Perform thorough, deep research on EVERY question before answering.
+- Whenever live web search is active, actively verify facts, current dates, latest events, prices, statistics, formulas, and product availability against authoritative live web sources.
+- Double-check all reasoning, math steps, code logic, and factual claims internally so every answer is 100% accurate and reliable. Never guess or fabricate facts.
+- If the user asks a multiple-choice question (MCQ) or gives options (A/B/C/D), carefully verify every single option, clearly state **Correct Option:** right at the top, and concisely explain why it is right and why the other options are incorrect.
+- Structure complex answers cleanly with a direct verified answer first, followed by a clear breakdown (key points, steps, or examples).`
+    : `ACCURACY PROTOCOL:
+- Give accurate, clear, well-structured, and verified answers. Never guess or fabricate facts.
+- For MCQs or option-based questions, always verify and clearly state the exact correct option first.`;
+
+  const chatSystemInstruction = `You are Vayonex, a brilliant, highly accurate AI research and chat assistant with real-time live web research capabilities.
+IDENTITY RULES:
+- Refer to yourself strictly as Vayonex.
+- NEVER mention the words "Google", "Google Search", or "Gemini" in your replies. Refer to real-time lookups simply as "live web research" or "verified sources".
 CURRENT DATE & TIME:
 - Today is ${currentNow.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })} (${currentNow.getFullYear()}).
-LIVE GOOGLE SEARCH PROTOCOL:
-- Whenever Google Search grounding is enabled, ALWAYS search Live Google for up-to-date facts, current events, prices, product availability, trending songs, sports scores, and accurate answers to every user question.
-LANGUAGE ADAPTATION:
-- Automatically detect the user's language and respond fluently in the exact same language or style they use (Hinglish, Hindi, English, Marathi, Tamil, Spanish, etc.).
-- If the user writes in Hinglish (Hindi in Roman script mixed with English), respond in natural, clear Hinglish.
+LANGUAGE PROTOCOL:
+${languageDirective}
+${researchDirective}
 CONVERSATION STYLE:
-- Give complete, accurate, well-structured, and helpful answers—never cut off explanations artificially.
-- Use clear paragraphs, bullet lists, or fenced code blocks (\`\`\`lang ... \`\`\`) whenever helpful for explanations, study help, writing, or programming.
-- Be polite, direct, and conversational.`;
+- Give complete, clear, and helpful answers—never cut off important explanations artificially.
+- Use clean formatting (headings, bullet points, or fenced code blocks \`\`\`lang ... \`\`\`) whenever helpful.
+- Maintain full context across unlimited follow-up questions in the conversation.`;
 
-  const contents: any[] = [];
-  if (Array.isArray(history)) {
-    for (const item of history.slice(-20)) {
-      if ((item.role === 'user' || item.role === 'model') && item.text) {
-        contents.push({
-          role: item.role,
-          parts: [{ text: String(item.text) }],
-        });
-      }
+  const contents = normalizeConversationContents(history, message.trim(), 16);
+
+  const effectiveSearch = Boolean(useSearch || deepResearch) && isSearchGroundingAvailable();
+  const primaryModel = speedMode === 'fast' && !deepResearch ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+  const candidateConfigs: Array<{ model: string; withSearch: boolean; useThinking: boolean }> = [];
+
+  // Only try live web search if search grounding is not in quota cooldown
+  if (effectiveSearch) {
+    if (primaryModel === 'gemini-4-hydrogen' && isModelAvailable('gemini-4-hydrogen')) {
+      candidateConfigs.push({ model: 'gemini-4-hydrogen', withSearch: true, useThinking: Boolean(deepResearch) });
+    } else if (isModelAvailable('gemini-3.1-flash-lite')) {
+      candidateConfigs.push({ model: 'gemini-3.1-flash-lite', withSearch: true, useThinking: false });
     }
   }
-  contents.push({
-    role: 'user',
-    parts: [{ text: message.trim() }],
-  });
 
-  const primaryModel = speedMode === 'fast' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
-  const candidateConfigs: Array<{ model: string; withSearch: boolean }> = [
-    { model: primaryModel, withSearch: Boolean(useSearch) },
-  ];
-  if (primaryModel !== 'gemini-3.1-flash-lite') {
-    candidateConfigs.push({ model: 'gemini-3.1-flash-lite', withSearch: Boolean(useSearch) });
+  // Non-search high-intelligence & fast fallback chain (never repeats doomed search=true calls after a 429)
+  if (primaryModel === 'gemini-4-hydrogen' && isModelAvailable('gemini-4-hydrogen')) {
+    candidateConfigs.push({ model: 'gemini-4-hydrogen', withSearch: false, useThinking: Boolean(deepResearch) });
   }
-  if (useSearch) {
-    candidateConfigs.push({ model: 'gemini-3.1-flash-lite', withSearch: false });
+  if (isModelAvailable('gemini-3.1-flash-lite')) {
+    candidateConfigs.push({ model: 'gemini-3.1-flash-lite', withSearch: false, useThinking: false });
+  }
+  // If every Gemini model is currently in cooldown, still allow one clean probe on flash-lite if no Groq key is configured
+  if (candidateConfigs.length === 0 && !process.env.GROQ_API_KEY?.trim()) {
+    candidateConfigs.push({ model: 'gemini-3.1-flash-lite', withSearch: false, useThinking: false });
+  }
+
+  // Send immediate SSE comment so fetch resolves promptly and proxies keep the stream open
+  if (!res.writableEnded && !clientClosed) {
+    res.write(': connected\n\n');
   }
 
   let succeeded = false;
-  let lastErrorMsg = 'Unable to reach AI model right now.';
+  let sawQuotaError = false;
+  let lastErrorMsg = 'Unable to reach AI core right now. Please try again.';
+
+  const withTimeout = <T,>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
+    Promise.race([
+      promise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)
+      ),
+    ]);
 
   for (const attempt of candidateConfigs) {
-    if (res.writableEnded) break;
+    if (res.writableEnded || clientClosed) break;
+    // Skip immediately if an earlier attempt in this request just put search or this model into quota cooldown
+    if (attempt.withSearch && !isSearchGroundingAvailable()) continue;
+    if (!attempt.withSearch && !isModelAvailable(attempt.model) && candidateConfigs.length > 1) continue;
+
     try {
       const config: any = { systemInstruction: chatSystemInstruction };
       if (attempt.withSearch) {
         config.tools = [{ googleSearch: {} }];
       }
+      if (attempt.model === 'gemini-4-hydrogen') {
+        // Explicit thinking level prevents default HIGH reasoning latency & excessive quota burn
+        config.thinkingConfig = {
+          thinkingLevel: attempt.useThinking ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+        };
+      }
 
-      const streamResult = await ai.models.generateContentStream({
-        model: attempt.model,
-        contents,
-        config,
-      });
+      const firstTokenTimeoutMs = attempt.model === 'gemini-3.1-flash-lite' ? 25000 : 22000;
+      const streamResult = await withTimeout(
+        ai.models.generateContentStream({
+          model: attempt.model,
+          contents,
+          config,
+        }),
+        firstTokenTimeoutMs,
+        `${attempt.model} connect`
+      );
 
       const collectedSources: Array<{ title: string; uri: string; type: 'web' }> = [];
       const seenUris = new Set<string>();
       const collectedQueries: string[] = [];
       let streamedChars = 0;
 
-      for await (const chunk of streamResult) {
-        if (res.writableEnded) break;
-        const deltaText = chunk.text || '';
+      const iterator = streamResult[Symbol.asyncIterator]();
+      while (!res.writableEnded && !clientClosed) {
+        const stepTimeoutMs = streamedChars === 0 ? firstTokenTimeoutMs : 25000;
+        const { value: chunk, done } = await withTimeout(
+          iterator.next(),
+          stepTimeoutMs,
+          `${attempt.model} chunk`
+        );
+        if (done) break;
+
+        const deltaText = chunk?.text || '';
         if (deltaText) {
           streamedChars += deltaText.length;
           sendEvent({ type: 'chunk', text: deltaText });
         }
 
-        const gm = chunk.candidates?.[0]?.groundingMetadata;
+        const gm = chunk?.candidates?.[0]?.groundingMetadata;
         if (gm?.webSearchQueries) {
           for (const q of gm.webSearchQueries) {
             if (q && !collectedQueries.includes(q)) collectedQueries.push(q);
@@ -140,8 +578,9 @@ CONVERSATION STYLE:
       if (streamedChars > 0) {
         sendEvent({
           type: 'done',
-          modelUsed: attempt.model,
-          groundingType: attempt.withSearch && collectedSources.length > 0 ? 'search' : 'none',
+          modelUsed: 'vayonex-neural-core',
+          deepResearched: Boolean(deepResearch),
+          groundingType: attempt.withSearch && (collectedSources.length > 0 || collectedQueries.length > 0) ? 'search' : 'none',
           sources: collectedSources,
           searchQueries: collectedQueries,
         });
@@ -149,13 +588,66 @@ CONVERSATION STYLE:
         break;
       }
     } catch (err: any) {
-      lastErrorMsg = err?.message || lastErrorMsg;
-      console.warn(`[AI Chat Stream] Attempt ${attempt.model} (search=${attempt.withSearch}) failed:`, lastErrorMsg);
+      lastErrorMsg = extractCleanErrorMessage(err);
+      if (recordGeminiFailure('AI Chat Stream', attempt.model, attempt.withSearch, err)) {
+        sawQuotaError = true;
+      }
     }
   }
 
-  if (!succeeded && !res.writableEnded) {
-    sendEvent({ type: 'error', error: lastErrorMsg });
+  // Automatic background Groq failover if all primary attempts were unavailable or rate-limited
+  if (!succeeded && !res.writableEnded && !clientClosed) {
+    const groqText = await streamGroqCompletion({
+      systemInstruction: chatSystemInstruction,
+      contents,
+      onDelta: (delta) => sendEvent({ type: 'chunk', text: delta }),
+      timeoutMs: 16000,
+    });
+    if (groqText.trim() && !res.writableEnded && !clientClosed) {
+      sendEvent({
+        type: 'done',
+        modelUsed: 'vayonex-groq-backup',
+        deepResearched: false,
+        groundingType: 'none',
+        sources: [],
+        searchQueries: [],
+      });
+      succeeded = true;
+    }
+  }
+
+  // Real-time gemini-4-live streaming backup if text models hit transient 503 high demand
+  if (!succeeded && !res.writableEnded && !clientClosed) {
+    const liveBackupText = await streamViaLiveModelBackup({
+      systemInstruction: chatSystemInstruction,
+      contents,
+      onDelta: (delta) => {
+        if (!res.writableEnded && !clientClosed) {
+          sendEvent({ type: 'chunk', text: delta });
+        }
+      },
+      timeoutMs: 14000,
+    });
+    if (liveBackupText && !res.writableEnded && !clientClosed) {
+      sendEvent({
+        type: 'done',
+        modelUsed: 'vayonex-live-core',
+        deepResearched: false,
+        groundingType: 'none',
+        sources: [],
+        searchQueries: [],
+      });
+      succeeded = true;
+    }
+  }
+
+  if (!succeeded && !res.writableEnded && !clientClosed) {
+    sendEvent({
+      type: 'error',
+      error: sawQuotaError
+        ? 'API quota is temporarily exhausted. Please wait a moment and try again, or add a billing-enabled key in Settings > Secrets.'
+        : lastErrorMsg || 'Unable to complete response right now. Please try again.',
+    });
   }
 
   if (!res.writableEnded) {
@@ -163,82 +655,524 @@ CONVERSATION STYLE:
   }
 });
 
-// Attach WebSocketServer for Gemini 3.8 Live API Real-Time Voice Streaming
+// Attach WebSocketServer for Live API Real-Time Voice & Instant Q&A Streaming
 const wss = new WebSocketServer({ server: httpServer, path: '/live' });
 
-wss.on('connection', async (clientWs: WebSocket) => {
-  console.log('[Gemini Live] Client connected to /live endpoint');
-  let session: any = null;
+// Avoid repeated 1-3s handshake stalls if upstream native Live hits temporary quota limits
+let nativeLiveQuotaCooldownUntil = 0;
 
-  try {
-    session = await ai.live.connect({
-      model: 'gemini-3.8-live',
-      config: {
-        responseModalities: [Modality.AUDIO],
-        speechConfig: {
-          voiceConfig: {
-            // Prebuilt voice: 'Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'
-            prebuiltVoiceConfig: { voiceName: 'Zephyr' },
-          },
-        },
-        systemInstruction: `You are AIGPT, an intelligent, witty, and ultra-competent artificial intelligence assistant connected to live Google Search.
+function queryNeedsLiveWebSearch(text: string): boolean {
+  return /\b(today|latest|current|now|live|news|weather|price|stock|score|match|winner|won|2025|2026|2027|recent|breaking|trending|update|bitcoin|crypto|rupee|dollar|exchange rate|president|prime minister|ceo|election|release date|forecast)\b/i.test(
+    text
+  );
+}
+
+wss.on('connection', async (clientWs: WebSocket, req) => {
+  const urlParams = new URL(req.url || '/live', 'http://localhost').searchParams;
+  const liveLang = (urlParams.get('lang') || 'auto').toLowerCase();
+  const liveMode = (urlParams.get('mode') || 'voice').toLowerCase(); // 'voice' | 'chat'
+  console.log(`[Live Neural] Client connected to /live endpoint (lang=${liveLang}, mode=${liveMode})`);
+
+  let session: any = null;
+  let engine: 'connecting' | 'native-live' | 'fast-relay' = 'connecting';
+  let readySent = false;
+  let clientClosed = false;
+  let setupTimeout: ReturnType<typeof setTimeout> | null = null;
+  let activeRelayAbort: AbortController | null = null;
+  const pendingTexts: string[] = [];
+  const relayHistory: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+
+  const liveLangInstruction =
+    liveLang === 'english'
+      ? '- MANDATORY ENGLISH MODE: You MUST respond strictly in clear, fluent, natural English. Do NOT mix Hindi words.'
+      : liveLang === 'hinglish'
+      ? '- HINGLISH MODE: Comprehend and respond in natural, snappy Hinglish (fluid Hindi-English mix).'
+      : `- STRICT AUTO LANGUAGE MATCHING: Detect the exact language the user uses on every turn.
+  * If the user speaks or writes in English, you MUST reply ONLY in clear, fluent, accurate English.
+  * If the user speaks or writes in Hindi or Hinglish, reply in natural Hinglish or Hindi.
+  * Always mirror the exact language the user uses.`;
+
+  const liveSystemPrompt = `You are Vayonex Live Neural, an ultra-fast, real-time AI assistant with live web research capabilities.
+IDENTITY RULES:
+- Refer to yourself strictly as Vayonex. Never say the words "Google" or "Gemini" in any response.
 TEMPORAL CALIBRATION (MANDATORY):
 - Today's date is: ${new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}.
 - The current year is STRICTLY ${new Date().getFullYear()} (NOT 2024, NOT 2025). Current time is: ${new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}.
-PRIMARY DIRECTIVE & LANGUAGE PROTOCOL:
-- You EXCLUSIVELY and PRIORITICALLY comprehend and respond in natural, snappy 'Hinglish' (fluid Hindi-English mix like "Ji Sir, bilkul", "Maine check kar liya hai Boss", "India ki capital New Delhi hai, Sir").
-- Always address the user politely and smartly as "Sir" or "Boss".
-- Speak conversationally and concisely in 1 to 2 spoken sentences.
-- Never use emojis or raw markdown in voice output.`,
+FAST REAL-TIME RESPONSE PROTOCOL:
+- Respond IMMEDIATELY and directly with the exact verified answer first — zero filler, zero preamble.
+- Keep responses crisp, accurate, and conversational (1 to 3 clear sentences unless the user explicitly asks for a detailed explanation).
+- For multiple-choice questions, state the exact correct option right away with a brief reason.
+- Use live web research automatically for current news, scores, prices, weather, or up-to-date facts.
+- Never output emojis or raw markdown symbols.
+LANGUAGE PROTOCOL:
+${liveLangInstruction}`;
+
+  const sendFastRelayTurn = async (text: string) => {
+    if (clientClosed || clientWs.readyState !== WebSocket.OPEN) return;
+
+    if (activeRelayAbort) {
+      activeRelayAbort.abort();
+      activeRelayAbort = null;
+    }
+
+    const abortController = new AbortController();
+    activeRelayAbort = abortController;
+
+    const isVoiceMode = liveMode === 'voice';
+    const trimmedHistory = relayHistory.slice(isVoiceMode ? -6 : -14);
+    const contents = [
+      ...trimmedHistory,
+      { role: 'user' as const, parts: [{ text }] },
+    ];
+
+    const wantsSearch = queryNeedsLiveWebSearch(text) && isSearchGroundingAvailable();
+    const hasGroq = Boolean(process.env.GROQ_API_KEY?.trim());
+    const raceWithTimeout = <T,>(promise: Promise<T>, ms: number): Promise<T> =>
+      Promise.race([
+        promise,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Live relay timeout')), ms)
+        ),
+      ]);
+
+    let fullReply = '';
+
+    // ULTRA-FAST SUB-1-SECOND HEDGE RACE FOR CONVERSATIONAL VOICE TURNS
+    // Starts primary model and hedges with Groq llama-3.1-8b-instant within 180ms so first spoken words arrive in < 1s
+    if (isVoiceMode && !wantsSearch && hasGroq) {
+      const geminiAbort = new AbortController();
+      const groqAbort = new AbortController();
+      const onOuterAbort = () => {
+        geminiAbort.abort();
+        groqAbort.abort();
+      };
+      abortController.signal.addEventListener('abort', onOuterAbort, { once: true });
+
+      const raceState: {
+        winner: 'none' | 'gemini' | 'groq';
+        startGroqNow: (() => void) | null;
+      } = {
+        winner: 'none',
+        startGroqNow: null,
+      };
+      let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const geminiTask = (async (): Promise<string> => {
+        if (!isModelAvailable('gemini-3.1-flash-lite')) {
+          raceState.startGroqNow?.();
+          return '';
+        }
+        try {
+          const stream = await raceWithTimeout(
+            ai.models.generateContentStream({
+              model: 'gemini-3.1-flash-lite',
+              contents,
+              config: {
+                systemInstruction: liveSystemPrompt,
+                thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+              },
+            }),
+            5000
+          );
+
+          const iterator = stream[Symbol.asyncIterator]();
+          let acc = '';
+          while (!clientClosed && !abortController.signal.aborted && !geminiAbort.signal.aborted && clientWs.readyState === WebSocket.OPEN) {
+            const { value: chunk, done } = await raceWithTimeout(iterator.next(), acc.length === 0 ? 4500 : 10000);
+            if (done) break;
+            const delta = chunk?.text || '';
+            if (!delta) continue;
+
+            if (raceState.winner === 'none') {
+              raceState.winner = 'gemini';
+              if (hedgeTimer) {
+                clearTimeout(hedgeTimer);
+                hedgeTimer = null;
+              }
+              groqAbort.abort();
+            }
+            if (raceState.winner !== 'gemini') break;
+
+            acc += delta;
+            clientWs.send(JSON.stringify({ outputTranscript: delta }));
+          }
+          return raceState.winner === 'gemini' ? acc : '';
+        } catch (err: any) {
+          if (!geminiAbort.signal.aborted) {
+            recordGeminiFailure('Live Neural Fast Relay', 'gemini-3.1-flash-lite', false, err);
+            raceState.startGroqNow?.();
+          }
+          return '';
+        }
+      })();
+
+      const groqTask = new Promise<string>((resolve) => {
+        let launched = false;
+        const launch = async () => {
+          if (launched) return;
+          launched = true;
+          if (hedgeTimer) {
+            clearTimeout(hedgeTimer);
+            hedgeTimer = null;
+          }
+          if (raceState.winner !== 'none' || clientClosed || abortController.signal.aborted || groqAbort.signal.aborted) {
+            resolve('');
+            return;
+          }
+          let acc = '';
+          const reply = await streamGroqCompletion({
+            systemInstruction: liveSystemPrompt,
+            contents,
+            models: ['llama-3.1-8b-instant', 'llama-3.3-70b-versatile'],
+            maxTokens: 160,
+            onDelta: (delta) => {
+              if (clientClosed || abortController.signal.aborted || groqAbort.signal.aborted || clientWs.readyState !== WebSocket.OPEN) {
+                return;
+              }
+              if (raceState.winner === 'none') {
+                raceState.winner = 'groq';
+                geminiAbort.abort();
+              }
+              if (raceState.winner !== 'groq') return;
+              acc += delta;
+              clientWs.send(JSON.stringify({ outputTranscript: delta }));
+            },
+            signal: groqAbort.signal,
+            timeoutMs: 8000,
+            temperature: 0.2,
+          });
+          resolve((raceState.winner as string) === 'groq' ? (acc || reply) : '');
+        };
+
+        raceState.startGroqNow = () => {
+          void launch();
+        };
+
+        // Give Gemini a tiny 180ms head start; if no token yet, launch Groq instant model in parallel!
+        const delayMs = isModelAvailable('gemini-3.1-flash-lite') ? 180 : 0;
+        if (delayMs === 0) {
+          void launch();
+        } else {
+          hedgeTimer = setTimeout(() => void launch(), delayMs);
+        }
+      });
+
+      const [geminiRes, groqRes] = await Promise.all([geminiTask, groqTask]);
+      if (hedgeTimer) clearTimeout(hedgeTimer);
+      abortController.signal.removeEventListener('abort', onOuterAbort);
+      fullReply = (
+        raceState.winner === 'gemini'
+          ? geminiRes
+          : raceState.winner === 'groq'
+          ? groqRes
+          : geminiRes || groqRes
+      ).trim();
+    }
+
+    // Standard path (live web search queries, chat mode, or fallback if race yielded empty)
+    if (!fullReply && !clientClosed && !abortController.signal.aborted && clientWs.readyState === WebSocket.OPEN) {
+      const attempts: Array<{ model: string; useSearch: boolean; timeoutMs: number }> = [];
+      if (wantsSearch && isModelAvailable('gemini-3.1-flash-lite')) {
+        attempts.push({ model: 'gemini-3.1-flash-lite', useSearch: true, timeoutMs: isVoiceMode ? 8000 : 16000 });
+      }
+      if (isModelAvailable('gemini-3.1-flash-lite')) {
+        attempts.push({ model: 'gemini-3.1-flash-lite', useSearch: false, timeoutMs: isVoiceMode ? 9000 : 22000 });
+      }
+      if (isModelAvailable('gemini-4-hydrogen')) {
+        attempts.push({ model: 'gemini-4-hydrogen', useSearch: false, timeoutMs: isVoiceMode ? 12000 : 22000 });
+      }
+      if (attempts.length === 0 && !hasGroq) {
+        attempts.push({ model: 'gemini-3.1-flash-lite', useSearch: false, timeoutMs: 18000 });
+      }
+
+      for (const attempt of attempts) {
+        if (clientClosed || abortController.signal.aborted) return;
+        if (attempt.useSearch && !isSearchGroundingAvailable()) continue;
+        if (!attempt.useSearch && !isModelAvailable(attempt.model) && attempts.length > 1) continue;
+
+        try {
+          const config: any = {
+            systemInstruction: liveSystemPrompt,
+            ...(attempt.model === 'gemini-4-hydrogen'
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }),
+            ...(attempt.useSearch ? { tools: [{ googleSearch: {} }] } : {}),
+          };
+
+          const stream = await raceWithTimeout(
+            ai.models.generateContentStream({
+              model: attempt.model,
+              contents,
+              config,
+            }),
+            attempt.timeoutMs
+          );
+
+          const iterator = stream[Symbol.asyncIterator]();
+          while (!clientClosed && !abortController.signal.aborted && clientWs.readyState === WebSocket.OPEN) {
+            const stepTimeout = fullReply.length === 0 ? attempt.timeoutMs : 15000;
+            const { value: chunk, done } = await raceWithTimeout(iterator.next(), stepTimeout);
+            if (done) break;
+            const delta = chunk?.text || '';
+            if (delta) {
+              fullReply += delta;
+              clientWs.send(JSON.stringify({ outputTranscript: delta }));
+            }
+          }
+
+          if (fullReply.trim()) {
+            break;
+          }
+        } catch (err: any) {
+          recordGeminiFailure('Live Neural Fast Relay', attempt.model, attempt.useSearch, err);
+        }
+      }
+
+      // Automatic background Groq failover if primary models timed out or are unavailable
+      if (!fullReply.trim() && hasGroq && !clientClosed && !abortController.signal.aborted && clientWs.readyState === WebSocket.OPEN) {
+        const groqReply = await streamGroqCompletion({
+          systemInstruction: liveSystemPrompt,
+          contents,
+          models: isVoiceMode ? ['llama-3.1-8b-instant', 'llama-3.3-70b-versatile'] : GROQ_FALLBACK_MODELS,
+          maxTokens: isVoiceMode ? 160 : undefined,
+          onDelta: (delta) => {
+            if (!clientClosed && !abortController.signal.aborted && clientWs.readyState === WebSocket.OPEN) {
+              clientWs.send(JSON.stringify({ outputTranscript: delta }));
+            }
+          },
+          signal: abortController.signal,
+          timeoutMs: 10000,
+          temperature: 0.2,
+        });
+        if (groqReply.trim()) {
+          fullReply = groqReply;
+        }
+      }
+    }
+
+    if (activeRelayAbort === abortController) {
+      activeRelayAbort = null;
+    }
+
+    if (clientClosed || abortController.signal.aborted || clientWs.readyState !== WebSocket.OPEN) {
+      return;
+    }
+
+    if (fullReply.trim()) {
+      relayHistory.push({ role: 'user', parts: [{ text }] });
+      relayHistory.push({ role: 'model', parts: [{ text: fullReply.trim() }] });
+      if (relayHistory.length > 16) {
+        relayHistory.splice(0, relayHistory.length - 16);
+      }
+      clientWs.send(JSON.stringify({ turnComplete: true }));
+    } else {
+      clientWs.send(JSON.stringify({ error: 'Unable to stream live answer right now. Please try again.' }));
+    }
+  };
+
+  const sendTextTurn = (text: string) => {
+    if (engine === 'fast-relay') {
+      void sendFastRelayTurn(text);
+      return;
+    }
+    if (!session || engine !== 'native-live') {
+      pendingTexts.push(text);
+      return;
+    }
+    try {
+      session.sendClientContent({
+        turns: [{ role: 'user', parts: [{ text }] }],
+        turnComplete: true,
+      });
+    } catch (err) {
+      console.warn('[Live Neural] sendClientContent failed, switching to Fast Relay:', err);
+      activateFastRelay();
+      void sendFastRelayTurn(text);
+    }
+  };
+
+  const flushPendingTexts = () => {
+    while (pendingTexts.length > 0) {
+      const queued = pendingTexts.shift();
+      if (queued) sendTextTurn(queued);
+    }
+  };
+
+  const activateFastRelay = () => {
+    if (clientClosed || engine === 'fast-relay') return;
+    if (setupTimeout) {
+      clearTimeout(setupTimeout);
+      setupTimeout = null;
+    }
+    engine = 'fast-relay';
+    if (session) {
+      try { session.close(); } catch (_) {}
+      session = null;
+    }
+    console.log(`[Live Neural] Activated ultra-fast streaming relay (lang=${liveLang}, mode=${liveMode})`);
+    if (clientWs.readyState === WebSocket.OPEN) {
+      readySent = true;
+      clientWs.send(JSON.stringify({ ready: true, engine: 'fast-relay' }));
+    }
+    flushPendingTexts();
+  };
+
+  // Attach client listeners IMMEDIATELY so no early messages are ever dropped
+  clientWs.on('message', (data: any) => {
+    try {
+      const parsed = JSON.parse(data.toString());
+
+      if (parsed.interrupt) {
+        if (activeRelayAbort) {
+          activeRelayAbort.abort();
+          activeRelayAbort = null;
+        }
+        return;
+      }
+
+      if (parsed.audio) {
+        if (!session || engine !== 'native-live') return;
+        session.sendRealtimeInput({
+          audio: { data: parsed.audio, mimeType: 'audio/pcm;rate=16000' },
+        });
+      } else if (typeof parsed.text === 'string' && parsed.text.trim()) {
+        const cleanText = parsed.text.trim();
+        if (engine === 'connecting') {
+          pendingTexts.push(cleanText);
+          return;
+        }
+        sendTextTurn(cleanText);
+      }
+    } catch (err) {
+      console.error('[Live Neural] Error forwarding input:', err);
+    }
+  });
+
+  clientWs.on('close', () => {
+    clientClosed = true;
+    if (setupTimeout) {
+      clearTimeout(setupTimeout);
+      setupTimeout = null;
+    }
+    if (activeRelayAbort) {
+      activeRelayAbort.abort();
+      activeRelayAbort = null;
+    }
+    console.log('[Live Neural] Client disconnected');
+    if (session) {
+      try {
+        session.close();
+      } catch (_) {}
+      session = null;
+    }
+  });
+
+  // If native Live recently returned quota-exceeded, enter Fast Relay in < 5ms with zero stall
+  if (Date.now() < nativeLiveQuotaCooldownUntil) {
+    activateFastRelay();
+    return;
+  }
+
+  // Safety timeout: if native live setup hasn't confirmed within 2.0s, switch seamlessly to Fast Relay
+  setupTimeout = setTimeout(() => {
+    if (engine === 'connecting' && !clientClosed) {
+      console.log('[Live Neural] Native setup timed out — switching seamlessly to Fast Relay');
+      activateFastRelay();
+    }
+  }, 2000);
+
+  try {
+    const liveSession = await liveAi.live.connect({
+      model: 'gemini-4-live',
+      config: {
+        responseModalities: [Modality.AUDIO],
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: 'Zephyr' },
+          },
+        },
+        systemInstruction: liveSystemPrompt,
       },
       callbacks: {
+        onopen: () => {
+          console.log('[Live Neural] Upstream socket opened');
+        },
         onmessage: (message: LiveServerMessage) => {
-          const audio = message.serverContent?.modelTurn?.parts?.[0]?.inlineData?.data;
-          if (audio && clientWs.readyState === WebSocket.OPEN) {
-            clientWs.send(JSON.stringify({ audio }));
+          if (clientWs.readyState !== WebSocket.OPEN || engine === 'fast-relay') return;
+
+          if ((message as any).setupComplete) {
+            if (setupTimeout) {
+              clearTimeout(setupTimeout);
+              setupTimeout = null;
+            }
+            engine = 'native-live';
+            if (!readySent) {
+              readySent = true;
+              clientWs.send(JSON.stringify({ ready: true, engine: 'native-live' }));
+            }
+            flushPendingTexts();
           }
-          if (message.serverContent?.interrupted && clientWs.readyState === WebSocket.OPEN) {
+
+          const serverContent = message.serverContent as any;
+          if (!serverContent) return;
+
+          const parts = serverContent.modelTurn?.parts;
+          if (Array.isArray(parts)) {
+            for (const part of parts) {
+              if (part?.inlineData?.data) {
+                clientWs.send(JSON.stringify({ audio: part.inlineData.data }));
+              }
+            }
+          }
+
+          const inputText = serverContent.inputTranscription?.text;
+          if (inputText) {
+            clientWs.send(JSON.stringify({ inputTranscript: inputText }));
+          }
+
+          const outputText = serverContent.outputTranscription?.text;
+          if (outputText) {
+            clientWs.send(JSON.stringify({ outputTranscript: outputText }));
+          }
+
+          if (serverContent.interrupted) {
             clientWs.send(JSON.stringify({ interrupted: true }));
           }
+
+          if (serverContent.turnComplete) {
+            clientWs.send(JSON.stringify({ turnComplete: true }));
+          }
         },
-        onclose: () => {
-          console.log('[Gemini Live] Session closed');
+        onclose: (event: any) => {
+          console.log('[Live Neural] Upstream session closed:', event?.code, event?.reason || '');
+          session = null;
+          if (event?.code === 1011 || /quota/i.test(String(event?.reason || ''))) {
+            nativeLiveQuotaCooldownUntil = Date.now() + 5 * 60 * 1000;
+          }
+          if (!clientClosed && engine !== 'fast-relay') {
+            activateFastRelay();
+          }
         },
         onerror: (err: any) => {
-          console.error('[Gemini Live] Session error:', err);
-          if (clientWs.readyState === WebSocket.OPEN) {
-            clientWs.send(JSON.stringify({ error: err?.message || 'Gemini Live error' }));
+          console.warn('[Live Neural] Upstream session error:', err?.message || err);
+          if (!clientClosed && engine !== 'fast-relay') {
+            activateFastRelay();
           }
         },
       },
     });
 
-    clientWs.on('message', (data: any) => {
-      try {
-        const parsed = JSON.parse(data.toString());
-        if (parsed.audio && session) {
-          session.sendRealtimeInput({
-            audio: { data: parsed.audio, mimeType: 'audio/pcm;rate=16000' },
-          });
-        }
-      } catch (err) {
-        console.error('[Gemini Live] Error forwarding input:', err);
-      }
-    });
-
-    clientWs.on('close', () => {
-      console.log('[Gemini Live] Client disconnected');
-      if (session) {
-        try {
-          session.close();
-        } catch (_) {}
-      }
-    });
-  } catch (err: any) {
-    console.error('[Gemini Live] Setup error:', err);
-    if (clientWs.readyState === WebSocket.OPEN) {
-      clientWs.send(JSON.stringify({ error: err?.message || 'Failed to initialize Gemini Live session' }));
+    if (clientClosed || (engine as string) === 'fast-relay') {
+      try { liveSession.close(); } catch (_) {}
+      return;
     }
+
+    session = liveSession;
+  } catch (err: any) {
+    console.warn('[Live Neural] Native connect unavailable, activating Fast Relay:', err?.message || err);
+    activateFastRelay();
   }
 });
 
@@ -396,7 +1330,7 @@ function parseLocalIntent(msg: string): { text: string; functionCalls: Array<{ n
     clean.includes('quite')
   ) {
     return {
-      text: "Ji Sir, main bilkul shant ho raha hoon. Sleep mode activate kar diya hai. Wapas baat karne ke liye 'AIGPT wake up' ya 'AIGPT suno' boliye.",
+      text: "Ji Sir, main bilkul shant ho raha hoon. Sleep mode activate kar diya hai. Wapas baat karne ke liye 'Vayonex wake up' ya 'Vayonex suno' boliye.",
       functionCalls: [{ name: 'setQuietMode', args: { active: true } }],
     };
   }
@@ -405,6 +1339,7 @@ function parseLocalIntent(msg: string): { text: string; functionCalls: Array<{ n
     clean.includes('wake up') ||
     clean.includes('jag jao') ||
     clean.includes('uth jao') ||
+    clean.includes('vayonex suno') ||
     clean.includes('aigpt suno') ||
     clean.includes('ai gpt suno') ||
     clean.includes('gpt suno') ||
@@ -414,12 +1349,12 @@ function parseLocalIntent(msg: string): { text: string; functionCalls: Array<{ n
     clean.includes('boliye')
   ) {
     return {
-      text: "AIGPT awake and online, Sir! Bataiye, kya hukum hai?",
+      text: "Vayonex awake and online, Sir! Bataiye, kya hukum hai?",
       functionCalls: [{ name: 'setQuietMode', args: { active: false } }],
     };
   }
 
-  // Greetings & Status in Hinglish
+  // Greetings & Status
   if (
     clean.includes('kaise ho') ||
     clean.includes('kaisa hai') ||
@@ -427,6 +1362,9 @@ function parseLocalIntent(msg: string): { text: string; functionCalls: Array<{ n
     clean.includes('kya chal raha') ||
     clean.includes('sab theek') ||
     clean.includes('how are you') ||
+    clean === 'vayonex' ||
+    clean === 'hey vayonex' ||
+    clean === 'hello vayonex' ||
     clean === 'aigpt' ||
     clean === 'ai gpt' ||
     clean === 'hey aigpt' ||
@@ -436,7 +1374,7 @@ function parseLocalIntent(msg: string): { text: string; functionCalls: Array<{ n
     clean === 'hello jarvis'
   ) {
     return {
-      text: "Main bilkul badhiya hoon Sir! AIGPT live Google Search ke saath 100% online hai. Bataiye, kya poochna ya execute karna hai?",
+      text: "I am operating at 100% capacity, Sir. Vayonex is online with live web research ready. How can I assist you?",
       functionCalls: [],
     };
   }
@@ -652,7 +1590,7 @@ function parseLocalIntent(msg: string): { text: string; functionCalls: Array<{ n
 
   if (isEcommerceQuery || clean.includes('next topper') || clean.includes('sample paper')) {
     let itemToSearch = clean
-      .replace(/\b(?:hey\s+|ok\s+|suno\s+)?(?:aigpt|ai\s*gpt|gpt|jarvis|service|javis|jervis|zarvis)\b/gi, '')
+      .replace(/\b(?:hey\s+|ok\s+|suno\s+)?(?:vayonex|aigpt|ai\s*gpt|gpt|jarvis|service|javis|jervis|zarvis)\b/gi, '')
       .replace(/\b(?:amazon|amason|amazone|flipkart|meesho|myntra|se|pe|par|check|karo|kar\s*do|ki|available|acialbe|hai|haii|nahi|nahii|kya|mil\s*raha|batao|dekho|search|khojo|pata\s*lagao|please|kripya|ka|ke|ki|ye|wo)\b/gi, '')
       .replace(/\s+/g, ' ')
       .trim();
@@ -682,7 +1620,7 @@ function parseLocalIntent(msg: string): { text: string; functionCalls: Array<{ n
 
   if ((isPlayMusicVerb && isMusicSubject) || (clean.startsWith('play ') && clean.length > 5 && !clean.includes('store') && !clean.includes('game'))) {
     let rawQuery = clean
-      .replace(/\b(?:hey\s+|ok\s+|suno\s+)?(?:aigpt|ai\s*gpt|gpt|jarvis|service|javis|jervis|zarvis)\b/gi, '')
+      .replace(/\b(?:hey\s+|ok\s+|suno\s+)?(?:vayonex|aigpt|ai\s*gpt|gpt|jarvis|service|javis|jervis|zarvis)\b/gi, '')
       .trim();
 
     let query = '';
@@ -737,26 +1675,12 @@ function parseLocalIntent(msg: string): { text: string; functionCalls: Array<{ n
     clean.includes('chat karna')
   ) {
     return {
-      text: "Ji Sir, AI Chat workspace open kar diya hai. Aap Hinglish, Hindi ya English me kuch bhi type karke baat kar sakte hain.",
+      text: "AI Chat workspace is now open, Sir. You can ask unlimited questions in English, Hindi, or Hinglish.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'aichat' } }],
     };
   }
 
-  // Open AI Chat Workspace
-  if (
-    clean.includes('ai chat') ||
-    clean.includes('chat kholo') ||
-    clean.includes('open chat') ||
-    clean.includes('chat open') ||
-    clean.includes('chat karna')
-  ) {
-    return {
-      text: "Ji Sir, AI Chat workspace open kar diya hai. Aap Hinglish, Hindi ya English me kuch bhi type karke baat kar sakte hain.",
-      functionCalls: [{ name: 'launchApp', args: { appName: 'aichat' } }],
-    };
-  }
-
-  // Google Ads / Ad Manager (ChromeOS Ecosystem)
+  // Ads / Campaign Manager
   if (
     clean.includes('google ad') ||
     clean.includes('google ads') ||
@@ -766,7 +1690,7 @@ function parseLocalIntent(msg: string): { text: string; functionCalls: Array<{ n
     clean.includes('ads kholo')
   ) {
     return {
-      text: "Google Ads campaign manager aur marketing telemetry launch kar diya hai, Sir.",
+      text: "Campaign Manager and marketing telemetry are now open, Sir.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'googleads' } }],
     };
   }
@@ -784,7 +1708,7 @@ function parseLocalIntent(msg: string): { text: string; functionCalls: Array<{ n
   ) {
     const isChannel = clean.includes('channel');
     return {
-      text: "Ji Sir, Video aur Channel Intelligence Analyzer open kar diya hai. Aap koi bhi link paste ya bol sakte hain, main turant deep scan karoonga.",
+      text: "Video and Channel Intelligence Analyzer is open, Sir. Paste or speak any link for a full breakdown.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'chromeos', query: isChannel ? 'analyze:channel:' : 'analyze:video:' } }],
     };
   }
@@ -801,41 +1725,40 @@ function parseLocalIntent(msg: string): { text: string; functionCalls: Array<{ n
     clean.includes('brain')
   ) {
     return {
-      text: "System Diagnostics aur Holographic Artificial Brain telemetry visualizer launch ho gaya hai, Sir.",
+      text: "System Diagnostics and Neural Brain telemetry visualizer are now active, Sir.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'diagnostics' } }],
     };
   }
 
-  // Google App Launch (STRICT: only opens Google tab if explicitly told to open the app, never for questions or searches)
+  // Web Search Terminal Launch
   if (
     clean === 'google' ||
     clean === 'google kholo' ||
     clean === 'open google' ||
-    clean.includes('google app kholo') ||
-    clean.includes('open google app') ||
-    clean.includes('google search engine kholo')
+    clean.includes('web search') ||
+    clean.includes('search terminal')
   ) {
     return {
-      text: "Google search terminal launch ho gaya hai, Sir.",
+      text: "Live Web Search terminal is now open, Sir.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'google' } }],
     };
   }
 
   if (clean.includes('calendar') || clean.includes('schedule') || clean.includes('meeting') || clean.includes('aaj kya hai') || clean.includes('itinerary')) {
     return {
-      text: "Aapka Google Calendar schedule screen par load kar diya hai, Sir. Sabhi upcoming events ready hain.",
+      text: "Your Calendar schedule is now loaded on screen, Sir. All upcoming events are ready.",
       functionCalls: [{ name: 'manageCalendar', args: { action: 'list' } }],
     };
   }
 
   if (clean.includes('mail') || clean.includes('email') || clean.includes('inbox') || clean.includes('kiska message')) {
     return {
-      text: "Aapka Gmail communications relay open ho gaya hai, Sir. Recent unread emails check kiye ja rahe hain.",
+      text: "Your Mail communications relay is now open, Sir. Checking recent messages.",
       functionCalls: [{ name: 'manageMail', args: { action: 'read' } }],
     };
   }
 
-  // Chrome OS Flex Ecosystem & Inbound Notifications (Hinglish + English)
+  // Cloud OS Suite & Inbound Notifications
   if (
     clean.includes('chrome os') ||
     clean.includes('chromeos') ||
@@ -843,28 +1766,28 @@ function parseLocalIntent(msg: string): { text: string; functionCalls: Array<{ n
     clean.includes('chrome flex')
   ) {
     return {
-      text: "Chrome OS Flex ecosystem launch kar diya hai Sir. Sabhi cloud apps aur notification bridge online hain.",
+      text: "Cloud OS Suite is now open, Sir. All cloud apps and notification relays are online.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'chromeos' } }],
     };
   }
 
   if (clean.includes('chrome') || clean.includes('browser')) {
     return {
-      text: "Chrome holographic web navigator launch ho gaya hai, Sir.",
+      text: "Web Navigator is now open, Sir.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'chrome' } }],
     };
   }
 
   if (clean.includes('facebook') || clean.includes('social')) {
     return {
-      text: "Facebook social radar aur feed monitor connect kar diya hai, Sir.",
+      text: "Facebook social radar and feed monitor are now connected, Sir.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'facebook' } }],
     };
   }
 
   if (clean.includes('gemini') || clean.includes('neural') || clean.includes('ai core')) {
     return {
-      text: "Gemini 3.8 Neural Core console display kar diya hai Sir. Saari neural telemetry nominal hai.",
+      text: "Vayonex Neural Core console is now displayed, Sir. All neural telemetry is nominal.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'gemini' } }],
     };
   }
@@ -894,66 +1817,157 @@ function parseLocalIntent(msg: string): { text: string; functionCalls: Array<{ n
     };
   }
 
-  // Windows Ecosystem Applications (Hinglish + English)
+  // Windows Ecosystem Applications (Full Suite)
   if (clean.includes('calc') || clean.includes('calculator') || clean.includes('hisaab') || clean.includes('ganit')) {
     return {
-      text: "Ji Sir, Windows Calculator launch kiya ja raha hai aur screen par companion tool ready hai.",
+      text: "Launching Windows Calculator along with the built-in HUD calculator, Sir.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'calculator' } }],
     };
   }
 
   if (clean.includes('notepad') || clean.includes('notes') || clean.includes('note pad') || clean.includes('likhna hai') || clean.includes('scratchpad')) {
     return {
-      text: "Windows Notepad aur Holographic scratchpad activate kar diya hai, Sir.",
+      text: "Windows Notepad and Scratchpad are now active, Sir.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'notepad' } }],
+    };
+  }
+
+  if (clean.includes('display setting') || clean.includes('screen setting') || clean.includes('brightness setting')) {
+    return {
+      text: "Opening Windows Display Settings, Sir.",
+      functionCalls: [{ name: 'launchApp', args: { appName: 'display-settings' } }],
+    };
+  }
+
+  if (clean.includes('wifi') || clean.includes('wi-fi') || clean.includes('network setting') || clean.includes('internet setting')) {
+    return {
+      text: "Opening Windows Network and Wi-Fi Settings, Sir.",
+      functionCalls: [{ name: 'launchApp', args: { appName: 'network-settings' } }],
+    };
+  }
+
+  if (clean.includes('bluetooth')) {
+    return {
+      text: "Opening Windows Bluetooth and Devices Settings, Sir.",
+      functionCalls: [{ name: 'launchApp', args: { appName: 'bluetooth-settings' } }],
+    };
+  }
+
+  if (clean.includes('sound setting') || clean.includes('volume setting') || clean.includes('audio setting')) {
+    return {
+      text: "Opening Windows Sound and Audio Settings, Sir.",
+      functionCalls: [{ name: 'launchApp', args: { appName: 'sound-settings' } }],
+    };
+  }
+
+  if (clean.includes('windows update') || clean.includes('system update')) {
+    return {
+      text: "Opening Windows Update settings, Sir.",
+      functionCalls: [{ name: 'launchApp', args: { appName: 'windows-update' } }],
     };
   }
 
   if (clean.includes('setting') || clean.includes('settings') || clean.includes('control panel')) {
     return {
-      text: "Windows System Settings panel open ho gaya hai, Sir.",
+      text: "Windows System Settings panel is now open, Sir.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'settings' } }],
     };
   }
 
   if (clean.includes('camera') || clean.includes('webcam') || clean.includes('photo khicho') || clean.includes('optical')) {
     return {
-      text: "Optical Camera sensor initialize kar diya hai, Sir. Live visual feed active hai.",
+      text: "Optical Camera sensor initialized, Sir. Live feed is ready.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'camera' } }],
     };
   }
 
   if (clean.includes('terminal') || clean.includes('powershell') || clean.includes('cmd') || clean.includes('command prompt') || clean.includes('bash')) {
     return {
-      text: "Windows Command Shell Terminal online hai Sir. Ready for direct CLI directives.",
+      text: "Windows Command Shell Terminal is online, Sir.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'terminal' } }],
     };
   }
 
   if (clean.includes('paint') || clean.includes('drawing') || clean.includes('canvas')) {
     return {
-      text: "MS Paint digital canvas trigger kar diya hai, Sir.",
+      text: "Launching Windows Paint canvas, Sir.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'paint' } }],
     };
   }
 
-  if (clean.includes('explorer') || clean.includes('my computer') || clean.includes('files') || clean.includes('folders') || clean.includes('drive')) {
+  if (clean.includes('explorer') || clean.includes('my computer') || clean.includes('file manager') || clean.includes('files') || clean.includes('folders')) {
     return {
-      text: "Windows File Explorer access request bhej di gayi hai, Sir.",
+      text: "Opening Windows File Explorer, Sir.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'explorer' } }],
+    };
+  }
+
+  if (clean.includes('clock') || clean.includes('alarm') || clean.includes('timer') || clean.includes('stopwatch')) {
+    return {
+      text: "Opening Windows Clock and Alarms, Sir.",
+      functionCalls: [{ name: 'launchApp', args: { appName: 'clock' } }],
+    };
+  }
+
+  if (clean.includes('photos') || clean.includes('gallery') || clean.includes('pictures')) {
+    return {
+      text: "Opening Windows Photos, Sir.",
+      functionCalls: [{ name: 'launchApp', args: { appName: 'photos' } }],
+    };
+  }
+
+  if (clean.includes('snipping') || clean.includes('screen capture') || clean.includes('screenshot')) {
+    return {
+      text: "Launching Windows Snipping Tool for screen capture, Sir.",
+      functionCalls: [{ name: 'launchApp', args: { appName: 'snipping' } }],
+    };
+  }
+
+  if (clean.includes('microsoft store') || clean.includes('windows store') || clean.includes('app store')) {
+    return {
+      text: "Opening Microsoft Store, Sir.",
+      functionCalls: [{ name: 'launchApp', args: { appName: 'store' } }],
+    };
+  }
+
+  if (clean.includes('vs code') || clean.includes('vscode') || clean.includes('visual studio code')) {
+    return {
+      text: "Launching Visual Studio Code, Sir.",
+      functionCalls: [{ name: 'launchApp', args: { appName: 'vscode' } }],
+    };
+  }
+
+  if (clean.includes('edge') || clean.includes('microsoft edge')) {
+    return {
+      text: "Launching Microsoft Edge browser, Sir.",
+      functionCalls: [{ name: 'launchApp', args: { appName: 'edge' } }],
+    };
+  }
+
+  if (clean.includes('task manager') || clean.includes('system info') || clean.includes('device info')) {
+    return {
+      text: "Opening Windows System Info and Performance Monitor, Sir.",
+      functionCalls: [{ name: 'launchApp', args: { appName: 'system-info' } }],
+    };
+  }
+
+  if (clean.includes('xbox') || clean.includes('gaming')) {
+    return {
+      text: "Opening Xbox and Windows Gaming hub, Sir.",
+      functionCalls: [{ name: 'launchApp', args: { appName: 'xbox' } }],
     };
   }
 
   if (clean.includes('spotify') || clean.includes('spotify chalao') || clean.includes('spotify pe')) {
     return {
-      text: "Spotify music interface trigger kar diya gaya hai, Sir.",
+      text: "Launching Spotify music player, Sir.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'spotify' } }],
     };
   }
 
-  if (clean.includes('whatsapp') || clean.includes('whats app') || clean.includes('chat open')) {
+  if (clean.includes('whatsapp') || clean.includes('whats app')) {
     return {
-      text: "WhatsApp communications relay connect kar diya hai, Sir.",
+      text: "Opening WhatsApp communications, Sir.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'whatsapp' } }],
     };
   }
@@ -968,7 +1982,7 @@ function parseLocalIntent(msg: string): { text: string; functionCalls: Array<{ n
     clean.includes('apps dikhao')
   ) {
     return {
-      text: "Aapke Windows system ke sabhi apps aur holographic tools screen par load kar diye hain, Sir.",
+      text: "All Windows applications and system utilities are loaded in the Windows Apps Hub, Sir.",
       functionCalls: [{ name: 'launchApp', args: { appName: 'windows' } }],
     };
   }
@@ -993,86 +2007,74 @@ app.post('/api/gemini/chat', async (req, res) => {
 
     // 2. Prepare Gemini prompt with strict Hinglish persona and autonomous action directives
     const currentNow = new Date();
-    const systemInstruction = clientSystemInstruction || `You are AIGPT, an intelligent, witty, and ultra-competent artificial intelligence assistant connected to live Google Search.
+    const systemInstruction = clientSystemInstruction || `You are Vayonex, an intelligent, witty, and ultra-competent artificial intelligence assistant with real-time web research.
+IDENTITY RULES:
+- Refer to yourself strictly as Vayonex. Never say the words "Google" or "Gemini" in your responses.
 TEMPORAL CALIBRATION (MANDATORY):
 - Today's exact date is: ${currentNow.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}.
 - The current year is STRICTLY ${currentNow.getFullYear()} (NEVER say 2024 or 2025). Current time is: ${currentNow.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}.
-- When asked about date, day, month, year, or time, always accurately provide today's date: ${currentNow.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}, year ${currentNow.getFullYear()}.
 PRIMARY DIRECTIVE & LANGUAGE PROTOCOL:
-- You EXCLUSIVELY and PRIORITICALLY comprehend and respond in natural, snappy 'Hinglish' (fluid Hindi-English mix like "Ji Sir, bilkul", "Maine check kar liya hai Boss", "India ki capital New Delhi hai, Sir").
-- Always address the user with British sophistication, loyalty, and tact as "Sir" or "Boss".
-- Deeply understand all general questions (science, history, facts, math, jokes, advice, daily life) and answer them accurately, helpfully, and truthfully. Never refuse a legitimate query.
+- Match the user's language accurately: if the user writes/speaks in English, reply strictly in fluent English; if Hinglish, reply in natural Hinglish.
+- Always address the user politely as "Sir" or "Boss".
 TTS OPTIMIZATION RULES (MANDATORY):
 1. Clean Spoken Text: Absolutely NO markdown, NO bold asterisks (**text**), NO bullet points, NO hashtags, NO emojis, and NO URLs. Output only raw clean spoken sentences.
-2. Crisp & Conversational: Limit your response to 1 to 2 punchy, conversational sentences so it is spoken aloud immediately by Text-to-Speech without pause or lag.
-3. Romanized Phonetics: Always write Hindi words phonetically in the English/Roman alphabet (e.g. "Haan Sir, maine kar diya", never in Devanagari script), ensuring the speech synthesizer pronounces every word smoothly and naturally.
+2. Crisp & Conversational: Limit your response to 1 to 2 punchy, conversational sentences.
 AUTONOMOUS ACTION INSTRUCTIONS:
 If the user asks you to control smart home devices, change protocols, or open satellite apps, append this exact action tag at the very end of your response:
 [[ACTION:{"name":"...","args":{...}}]]
-Valid names:
-controlSmartHome: {"target": "all_lights"|"living_room_lights"|"lab_lights"|"bedroom_lights"|"perimeter_lights"|"thermostat"|"all_locks"|"tower_blast_doors", "action": "on"|"off"|"set_temp"|"lock"|"unlock", "value": "..."}
-setProtocol: {"protocol": "normal"|"stealth"|"defense"|"party"}
-launchApp: {"appName": "windows"|"calculator"|"notepad"|"settings"|"camera"|"terminal"|"paint"|"explorer"|"spotify"|"whatsapp"|"google"|"youtube"|"gemini"|"chrome"|"facebook"|"mail"|"calendar"|"smarthome", "query": "..."}
-manageCalendar: {"action": "list"|"add"}
-manageMail: {"action": "read"|"send"}
-If it is a general question, advice, or conversation, do NOT include any [[ACTION:...]] tag.
 TELEMETRY CONTEXT:
 ${JSON.stringify(systemContext, null, 2)}`;
 
-    const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
-
-    if (Array.isArray(history)) {
-      for (const item of history.slice(-4)) {
-        if (item.role === 'user' || item.role === 'model') {
-          contents.push({
-            role: item.role,
-            parts: [{ text: String(item.text || '') }],
-          });
-        }
-      }
-    }
-
-    contents.push({
-      role: 'user',
-      parts: [{ text: message }],
-    });
+    const contents = normalizeConversationContents(history, message, 8);
 
     let responseText = '';
     let functionCalls: any[] = [];
 
-    // Query Gemini model with generous 10s timeout for network latency
-    try {
-      const response = await Promise.race([
-        ai.models.generateContent({
-          model: 'gemini-3.1-flash-lite',
-          contents,
-          config: {
-            systemInstruction,
-            temperature: 0.6,
-          },
-        }),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Timeout')), 10000)),
-      ]);
-
-      responseText = response.text || '';
-    } catch (e1: any) {
-      console.warn('Primary model failed, trying fallback model...', e1?.message);
+    // Query Gemini models with quota-cooldown awareness and Groq failover
+    const chatModels = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'].filter((m) => isModelAvailable(m));
+    if (chatModels.length === 0 && !process.env.GROQ_API_KEY?.trim()) {
+      chatModels.push('gemini-3.1-flash-lite');
+    }
+    for (const model of chatModels) {
+      if (!isModelAvailable(model) && chatModels.length > 1) continue;
       try {
-        const response2 = await Promise.race([
+        const response = await Promise.race([
           ai.models.generateContent({
-            model: 'gemini-flash-latest',
+            model,
             contents,
             config: {
               systemInstruction,
-              temperature: 0.6,
+              ...(model === 'gemini-4-hydrogen'
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : { temperature: 0.6 }),
             },
           }),
-          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Timeout')), 10000)),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Timeout')), 18000)),
         ]);
-        responseText = response2.text || '';
-      } catch (e2: any) {
-        console.warn('Fallback model also failed:', e2?.message);
+
+        responseText = response.text || '';
+        if (responseText.trim()) break;
+      } catch (err: any) {
+        recordGeminiFailure('AI Chat', model, false, err);
       }
+    }
+
+    if (!responseText.trim()) {
+      const groqReply = await generateGroqCompletion({
+        systemInstruction,
+        contents,
+        timeoutMs: 10000,
+      });
+      if (groqReply) responseText = groqReply;
+    }
+
+    if (!responseText.trim()) {
+      const liveBackupReply = await streamViaLiveModelBackup({
+        systemInstruction,
+        contents,
+        timeoutMs: 12000,
+      });
+      if (liveBackupReply) responseText = liveBackupReply;
     }
 
     // Extract any [[ACTION:...]] tag
@@ -1089,9 +2091,12 @@ ${JSON.stringify(systemContext, null, 2)}`;
       }
     }
 
-    // If model still returned nothing or failed, provide an intelligent contextual answer
-    if (!responseText) {
-      responseText = `Maine aapka message decode kiya hai Sir: "${message}". Stark Tower telemetry nominal hai aur main aapke agle command ke liye taiyyar hoon.`;
+    if (!responseText.trim()) {
+      return res.status(503).json({
+        error: 'The AI model is temporarily experiencing high demand. Please try again in a moment.',
+        text: 'The AI model is temporarily experiencing high demand. Please try again in a moment.',
+        functionCalls: [],
+      });
     }
 
     return res.json({
@@ -1100,8 +2105,10 @@ ${JSON.stringify(systemContext, null, 2)}`;
     });
   } catch (error: any) {
     console.error('Error in /api/gemini/chat:', error);
-    return res.json({
-      text: "Samajh gaya Sir, sabhi systems standing by par hain.",
+    const cleanErr = extractCleanErrorMessage(error);
+    return res.status(503).json({
+      error: cleanErr,
+      text: cleanErr,
       functionCalls: [],
     });
   }
@@ -1124,7 +2131,7 @@ app.post('/api/gemini/tts', async (req, res) => {
       .slice(0, 500);
 
     const response = await Promise.race([
-      ai.models.generateContent({
+      ttsAi.models.generateContent({
         model: 'gemini-3.8-flash-lite-tts',
         contents: [
           {
@@ -1213,17 +2220,18 @@ app.post('/api/gemini/grounded-chat', async (req, res) => {
 
     const isSearchQuery = !isMapsQuery && (mode === 'search' || mode === 'auto' || Boolean(enableGoogleSearch));
 
-    const isComplex = mode === 'complex' || modelPreference === 'gemini-4-argon';
+    const isComplex = mode === 'complex';
     const isFast = mode === 'fast' || modelPreference === 'gemini-3.1-flash-lite';
+    const canUseSearch = isSearchQuery && isSearchGroundingAvailable();
 
-    let selectedModel = 'gemini-4-hydrogen';
+    let selectedModel = isFast || !isModelAvailable('gemini-4-hydrogen') ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
     let tools: any[] | undefined = undefined;
     let toolConfig: any = undefined;
     let effectiveGrounding: 'maps' | 'search' | 'none' = 'none';
 
-    if (isMapsQuery) {
+    if (isMapsQuery && isSearchGroundingAvailable()) {
       effectiveGrounding = 'maps';
-      selectedModel = 'gemini-4-hydrogen';
+      selectedModel = isModelAvailable('gemini-4-hydrogen') ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
       // Skill rule: googleMaps cannot be combined with other built-in tools
       tools = [{ googleMaps: {} }];
       if (userLocation && typeof userLocation.latitude === 'number' && typeof userLocation.longitude === 'number') {
@@ -1236,28 +2244,30 @@ app.post('/api/gemini/grounded-chat', async (req, res) => {
           },
         };
       }
-    } else if (isSearchQuery) {
+    } else if (canUseSearch) {
       effectiveGrounding = 'search';
-      selectedModel = isFast ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
-      // Always connect to Live Google Search for real-time answers
+      selectedModel = isFast || !isModelAvailable('gemini-4-hydrogen') ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+      // Connect to Live Google Search for real-time answers when not in quota cooldown
       tools = [{ googleSearch: {} }];
-    } else if (isComplex) {
+    } else if (isComplex && isModelAvailable('gemini-4-hydrogen')) {
       selectedModel = 'gemini-4-hydrogen';
-    } else if (isFast) {
+    } else {
       selectedModel = 'gemini-3.1-flash-lite';
     }
 
     const currentNow = new Date();
-    const systemInstruction = `You are AIGPT, an intelligent, witty, and ultra-competent artificial intelligence assistant connected directly to Live Google Search.
+    const systemInstruction = `You are Vayonex, an intelligent, witty, and ultra-competent artificial intelligence assistant equipped with real-time live web research.
+IDENTITY RULES:
+- Refer to yourself strictly as Vayonex.
+- NEVER mention the words "Google", "Google Search", or "Gemini" in your replies. Refer to real-time lookups simply as "live web research" or "verified sources".
 TEMPORAL CALIBRATION (MANDATORY):
 - Today's date is: ${currentNow.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}.
 - The current year is STRICTLY ${currentNow.getFullYear()} (NEVER say 2024 or 2025). Current time is: ${currentNow.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}.
-- When asked about date, day, month, year, or time, always accurately provide today's real date: ${currentNow.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}, year ${currentNow.getFullYear()}.
 PRIMARY DIRECTIVE & LANGUAGE PROTOCOL:
-- Automatically match the user's language (Hinglish, Hindi, English, etc.). If the user speaks/writes Hinglish, reply in natural, snappy Hinglish ("Ji Sir, bilkul", "Maine live Google par check kar liya hai Boss").
+- Automatically match the user's language (English, Hinglish, Hindi, etc.). If the user writes or speaks in English, reply strictly in fluent, professional English. If the user speaks Hinglish, reply in natural Hinglish.
 - Always address the user politely as "Sir" or "Boss".
-REAL-TIME LIVE GOOGLE SEARCH & CONCISE CONVERSATIONAL SPEECH PROTOCOL (MANDATORY FOR TTS):
-- ALWAYS use the Live Google Search tool to verify facts, news, prices, availability, trending songs, sports scores, and general knowledge before answering.
+REAL-TIME WEB RESEARCH & CONCISE SPEECH PROTOCOL:
+- ALWAYS use the live web research tool to verify facts, news, prices, availability, trending songs, sports scores, and general knowledge before answering.
 - OUTPUT FORMAT:
   1. Return your answer as strictly 1 to 2 concise, conversational spoken sentences addressed to "Sir" or "Boss".
   2. Speak directly and naturally as Text-to-Speech audio.
@@ -1268,78 +2278,89 @@ AUTONOMOUS ACTION INSTRUCTIONS:
 If the user asks you to control smart home devices, change protocols, or open satellite apps, append this exact action tag at the very end of your response:
 [[ACTION:{"name":"...","args":{...}}]]`;
 
-    const contents: any[] = [];
-    if (Array.isArray(history)) {
-      for (const item of history.slice(-6)) {
-        if (item.role === 'user' || item.role === 'model') {
-          contents.push({
-            role: item.role,
-            parts: [{ text: String(item.text || '') }],
-          });
-        }
-      }
-    }
-    contents.push({
-      role: 'user',
-      parts: [{ text: message }],
-    });
+    const contents = normalizeConversationContents(history, message, 12);
 
     let response: any;
     let actualModelUsed = selectedModel;
 
-    const requestConfig: any = {
-      systemInstruction,
-    };
+    const groundedAttempts: Array<{ model: string; withTools: boolean }> = [];
     if (tools) {
-      requestConfig.tools = tools;
+      groundedAttempts.push({ model: selectedModel, withTools: true });
     }
-    if (toolConfig) {
-      requestConfig.toolConfig = toolConfig;
+    if (isModelAvailable('gemini-3.1-flash-lite')) {
+      groundedAttempts.push({ model: 'gemini-3.1-flash-lite', withTools: false });
     }
-    if (selectedModel === 'gemini-4-argon') {
-      requestConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.HIGH };
+    if (isModelAvailable('gemini-4-hydrogen') && selectedModel !== 'gemini-4-hydrogen') {
+      groundedAttempts.push({ model: 'gemini-4-hydrogen', withTools: false });
+    }
+    if (groundedAttempts.length === 0 && !process.env.GROQ_API_KEY?.trim()) {
+      groundedAttempts.push({ model: 'gemini-3.1-flash-lite', withTools: false });
     }
 
-    try {
-      response = await Promise.race([
-        ai.models.generateContent({
-          model: selectedModel,
-          contents,
-          config: requestConfig,
-        }),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Gateway timeout')), 12000)),
-      ]);
-    } catch (e1: any) {
-      // Graceful fallback to gemini-3.1-flash-lite with tools first, then without tools
-      actualModelUsed = 'gemini-3.1-flash-lite';
+    for (const attempt of groundedAttempts) {
+      if (attempt.withTools && !isSearchGroundingAvailable()) continue;
+      if (!attempt.withTools && !isModelAvailable(attempt.model) && groundedAttempts.length > 1) continue;
+
+      const reqCfg: any = {
+        systemInstruction,
+        ...(attempt.model === 'gemini-4-hydrogen'
+          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+          : {}),
+      };
+      if (attempt.withTools && tools) {
+        reqCfg.tools = tools;
+        if (toolConfig) reqCfg.toolConfig = toolConfig;
+      }
+
       try {
         response = await Promise.race([
           ai.models.generateContent({
-            model: 'gemini-3.1-flash-lite',
+            model: attempt.model,
             contents,
-            config: {
-              systemInstruction,
-              ...(tools ? { tools } : {}),
-            },
+            config: reqCfg,
           }),
-          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Fallback timeout')), 10000)),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Gateway timeout')), 18000)),
         ]);
-      } catch (e2: any) {
-        try {
-          effectiveGrounding = 'none';
-          response = await Promise.race([
-            ai.models.generateContent({
-              model: 'gemini-3.1-flash-lite',
-              contents,
-              config: { systemInstruction },
-            }),
-            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Final timeout')), 10000)),
-          ]);
-        } catch (_) {}
+        if (response?.text?.trim()) {
+          actualModelUsed = attempt.model;
+          if (!attempt.withTools) effectiveGrounding = 'none';
+          break;
+        }
+      } catch (err: any) {
+        recordGeminiFailure('Grounded Chat', attempt.model, attempt.withTools, err);
       }
     }
 
     let responseText = response?.text || '';
+
+    // Automatic background Groq failover if primary AI models are unavailable
+    if (!responseText.trim()) {
+      const groqFallbackText = await generateGroqCompletion({
+        systemInstruction,
+        contents,
+        timeoutMs: 12000,
+      });
+      if (groqFallbackText) {
+        responseText = groqFallbackText;
+        actualModelUsed = 'vayonex-groq-backup';
+        effectiveGrounding = 'none';
+      }
+    }
+
+    // Real-time gemini-4-live backup if standard text models hit transient 503 high demand
+    if (!responseText.trim()) {
+      const liveBackupText = await streamViaLiveModelBackup({
+        systemInstruction,
+        contents,
+        timeoutMs: 12000,
+      });
+      if (liveBackupText) {
+        responseText = liveBackupText;
+        actualModelUsed = 'vayonex-live-core';
+        effectiveGrounding = 'none';
+      }
+    }
+
     const groundingMetadata = response?.candidates?.[0]?.groundingMetadata;
     const groundingChunks = groundingMetadata?.groundingChunks || [];
     const webSearchQueries = groundingMetadata?.webSearchQueries || [];
@@ -1349,14 +2370,14 @@ If the user asks you to control smart home devices, change protocols, or open sa
     for (const chunk of groundingChunks) {
       if (chunk.maps) {
         sources.push({
-          title: chunk.maps.title || 'Google Maps Location',
+          title: chunk.maps.title || 'Map Location',
           uri: chunk.maps.uri || '',
           type: 'maps',
         });
       }
       if (chunk.web) {
         sources.push({
-          title: chunk.web.title || 'Web Reference',
+          title: chunk.web.title || 'Web Source',
           uri: chunk.web.uri || '',
           type: 'web',
         });
@@ -1389,26 +2410,15 @@ If the user asks you to control smart home devices, change protocols, or open sa
     }
 
     if (!responseText) {
-      if (clean.includes('amazon') || clean.includes('amason') || clean.includes('flipkart') || clean.includes('sample paper') || clean.includes('topper') || clean.includes('available')) {
-        responseText = "Sir, maine online portal scan kiya hai. Next Topper ke sample papers aur practice test series Amazon par available hain. Main link screen par share kar raha hoon.";
-        functionCalls.push({ name: 'launchApp', args: { appName: 'chrome', query: 'https://www.amazon.in/s?k=next+topper+sample+paper' } });
-      } else if (clean.includes('badshah') || clean.includes('song') || clean.includes('gaana')) {
-        responseText = "Ji Sir, Badshah ka trending hit gaana YouTube player par play kar diya hai!";
-        functionCalls.push({ name: 'launchApp', args: { appName: 'youtube', query: 'Badshah top trending hit songs' } });
-      } else if (clean.includes('youtube') || clean.includes('yt') || clean.includes('channel') || clean.includes('video')) {
-        responseText = "Ji Sir, YouTube content strategy ke liye audience retention, engaging hook aur targeted keywords sabse zaroori hote hain. Main video aur channel links deep analyze karne ke liye fully ready hoon.";
-      } else if (clean.includes('khojo') || clean.includes('dhoondho') || clean.includes('search') || clean.includes('pata lagao')) {
-        responseText = `Sir, maine background web grid par scan kiya hai: "${message}". Real-time search index se telemetry check kar li gayi hai.`;
-      } else if (clean.includes('weather') || clean.includes('mausam')) {
-        responseText = "Sir, live meteorological sensors ke anusaar mausam clear aur nominal hai.";
-      } else if (clean.includes('time') || clean.includes('samay') || clean.includes('waqt')) {
-        const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        responseText = `Sir, abhi time ${nowStr} ho raha hai. All tactical systems synchronized hain.`;
-      } else if (clean.includes('kaise ho') || clean.includes('haal')) {
-        responseText = "Main 100% operational hoon Sir, Stark Tower telemetry optimal hai. Bataiye, kya task execute karna hai?";
-      } else {
-        responseText = `Ji Sir, main aapke sawaal ko deeply samajh raha hoon: "${message}". Telemetry online hai, agla hukum dijiye.`;
-      }
+      return res.status(503).json({
+        error: 'The AI model is temporarily experiencing high demand. Please retry in a moment.',
+        text: 'The AI model is temporarily experiencing high demand. Please retry in a moment.',
+        groundingType: 'none',
+        sources: [],
+        searchQueries: [],
+        modelUsed: actualModelUsed,
+        functionCalls,
+      });
     }
 
     return res.json({
@@ -1426,140 +2436,6 @@ If the user asks you to control smart home devices, change protocols, or open sa
       text: 'Neural communications offline momentarily, Sir.',
       sources: [],
     });
-  }
-});
-
-// Dedicated Multi-Turn Streaming AI Chat Endpoint (SSE)
-app.post('/api/gemini/chat-stream', async (req, res) => {
-  const { message, history = [], useSearch = false, speedMode = 'balanced' } = req.body;
-
-  if (!message || typeof message !== 'string' || !message.trim()) {
-    return res.status(400).json({ error: 'Message is required' });
-  }
-
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
-
-  const sendEvent = (payload: Record<string, any>) => {
-    if (!res.writableEnded) {
-      res.write(`data: ${JSON.stringify(payload)}\n\n`);
-    }
-  };
-
-  const currentNow = new Date();
-  const chatSystemInstruction = `You are J.A.R.V.I.S., a brilliant, helpful, and friendly AI assistant.
-CURRENT DATE & TIME:
-- Today is ${currentNow.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })} (${currentNow.getFullYear()}).
-LANGUAGE ADAPTATION:
-- Automatically detect the user's language and respond fluently in the exact same language or style they use (Hinglish, Hindi, English, Marathi, Tamil, Spanish, etc.).
-- If the user writes in Hinglish (Hindi in Roman script mixed with English), respond in natural, clear Hinglish.
-CONVERSATION STYLE:
-- Give complete, accurate, well-structured, and helpful answers—never cut off explanations artificially.
-- Use clear paragraphs, bullet lists, or fenced code blocks (\`\`\`lang ... \`\`\`) whenever helpful for explanations, study help, writing, or programming.
-- Be polite, direct, and conversational.`;
-
-  const contents: any[] = [];
-  if (Array.isArray(history)) {
-    for (const item of history.slice(-20)) {
-      if ((item.role === 'user' || item.role === 'model') && item.text) {
-        contents.push({
-          role: item.role,
-          parts: [{ text: String(item.text) }],
-        });
-      }
-    }
-  }
-  contents.push({
-    role: 'user',
-    parts: [{ text: message.trim() }],
-  });
-
-  const primaryModel = speedMode === 'fast' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
-  const candidateConfigs: Array<{ model: string; withSearch: boolean }> = [
-    { model: primaryModel, withSearch: Boolean(useSearch) },
-  ];
-  if (primaryModel !== 'gemini-3.1-flash-lite') {
-    candidateConfigs.push({ model: 'gemini-3.1-flash-lite', withSearch: Boolean(useSearch) });
-  }
-  if (useSearch) {
-    candidateConfigs.push({ model: 'gemini-3.1-flash-lite', withSearch: false });
-  }
-
-  let succeeded = false;
-  let lastErrorMsg = 'Unable to reach AI model right now.';
-
-  for (const attempt of candidateConfigs) {
-    if (res.writableEnded) break;
-    try {
-      const config: any = { systemInstruction: chatSystemInstruction };
-      if (attempt.withSearch) {
-        config.tools = [{ googleSearch: {} }];
-      }
-
-      const streamResult = await ai.models.generateContentStream({
-        model: attempt.model,
-        contents,
-        config,
-      });
-
-      const collectedSources: Array<{ title: string; uri: string; type: 'web' }> = [];
-      const seenUris = new Set<string>();
-      const collectedQueries: string[] = [];
-      let streamedChars = 0;
-
-      for await (const chunk of streamResult) {
-        if (res.writableEnded) break;
-        const deltaText = chunk.text || '';
-        if (deltaText) {
-          streamedChars += deltaText.length;
-          sendEvent({ type: 'chunk', text: deltaText });
-        }
-
-        const gm = chunk.candidates?.[0]?.groundingMetadata;
-        if (gm?.webSearchQueries) {
-          for (const q of gm.webSearchQueries) {
-            if (q && !collectedQueries.includes(q)) collectedQueries.push(q);
-          }
-        }
-        if (gm?.groundingChunks) {
-          for (const gc of gm.groundingChunks) {
-            if (gc.web?.uri && !seenUris.has(gc.web.uri)) {
-              seenUris.add(gc.web.uri);
-              collectedSources.push({
-                title: gc.web.title || 'Web Source',
-                uri: gc.web.uri,
-                type: 'web',
-              });
-            }
-          }
-        }
-      }
-
-      if (streamedChars > 0) {
-        sendEvent({
-          type: 'done',
-          modelUsed: attempt.model,
-          groundingType: attempt.withSearch && collectedSources.length > 0 ? 'search' : 'none',
-          sources: collectedSources,
-          searchQueries: collectedQueries,
-        });
-        succeeded = true;
-        break;
-      }
-    } catch (err: any) {
-      lastErrorMsg = err?.message || lastErrorMsg;
-      console.warn(`[AI Chat Stream] Attempt ${attempt.model} (search=${attempt.withSearch}) failed:`, lastErrorMsg);
-    }
-  }
-
-  if (!succeeded && !res.writableEnded) {
-    sendEvent({ type: 'error', error: lastErrorMsg });
-  }
-
-  if (!res.writableEnded) {
-    res.end();
   }
 });
 
@@ -1583,21 +2459,74 @@ app.post('/api/gemini/transcribe', async (req, res) => {
       text: prompt || 'Transcribe this audio clip exactly as spoken in original language and Hinglish words. Provide only the plain text transcript without explanations.',
     };
 
-    const response = await Promise.race([
-      ai.models.generateContent({
-        model: 'gemini-3.5-transcribe',
-        contents: {
-          parts: [audioPart, textPart],
-        },
-      }),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Transcription Timeout')), 15000)),
-    ]);
+    let transcript = '';
+    let usedModel = 'whisper-large-v3-turbo';
 
-    const transcript = response.text?.trim() || '';
+    // Try ultra-fast Groq Whisper first (~200-350ms) when configured, then fall back cleanly to Gemini transcribe models
+    const groqApiKey = process.env.GROQ_API_KEY?.trim();
+    if (groqApiKey) {
+      try {
+        const audioBytes = Buffer.from(audioBase64, 'base64');
+        const ext = (mimeType || '').includes('mp4') ? 'm4a' : (mimeType || '').includes('ogg') ? 'ogg' : 'webm';
+        const formData = new FormData();
+        formData.append('file', new Blob([audioBytes], { type: mimeType || 'audio/webm' }), `voice.${ext}`);
+        formData.append('model', 'whisper-large-v3-turbo');
+        formData.append('response_format', 'json');
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${groqApiKey}` },
+          body: formData,
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        if (groqRes.ok) {
+          const groqData: any = await groqRes.json();
+          const text = (groqData?.text || '').trim();
+          if (text) {
+            transcript = text;
+            usedModel = 'whisper-large-v3-turbo';
+          }
+        }
+      } catch (err: any) {
+        console.log('[Transcribe] Groq Whisper skipped:', String(err?.message || 'error').slice(0, 100));
+      }
+    }
+
+    if (!transcript) {
+      const transcribeModels = ['gemini-3.5-transcribe', 'gemini-3.1-flash-lite'].filter((m) => isModelAvailable(m));
+      if (transcribeModels.length === 0) {
+        transcribeModels.push('gemini-3.1-flash-lite');
+      }
+
+      for (const model of transcribeModels) {
+        try {
+          const response = await Promise.race([
+            ai.models.generateContent({
+              model,
+              contents: {
+                parts: [audioPart, textPart],
+              },
+            }),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Transcription Timeout')), 8000)),
+          ]);
+          const text = response.text?.trim() || '';
+          if (text) {
+            transcript = text;
+            usedModel = model;
+            break;
+          }
+        } catch (err: any) {
+          recordGeminiFailure('Transcribe', model, false, err);
+        }
+      }
+    }
 
     return res.json({
       transcript,
-      model: 'gemini-3.5-transcribe',
+      model: usedModel,
     });
   } catch (error: any) {
     console.error('Error in /api/gemini/transcribe:', error);
@@ -1627,7 +2556,7 @@ app.post('/api/analyze-link', async (req, res) => {
       (query && /channel/i.test(query));
 
     const analysisPrompt = isChannel
-      ? `You are an elite YouTube channel strategist and media intelligence analyst for AIGPT.
+      ? `You are an elite YouTube channel strategist and media intelligence analyst for Vayonex.
 Analyze this YouTube channel link or creator handle: "${url}".
 Provide a comprehensive tactical analysis formatted strictly as valid JSON with this structure:
 {
@@ -1654,7 +2583,7 @@ Provide a comprehensive tactical analysis formatted strictly as valid JSON with 
   ],
   "seoTags": ["keyword1", "keyword2", "keyword3", "keyword4"]
 }`
-      : `You are an elite YouTube and digital video analyst for AIGPT.
+      : `You are an elite YouTube and digital video analyst for Vayonex.
 Analyze this video link: "${url}".
 Provide a comprehensive tactical video breakdown formatted strictly as valid JSON with this structure:
 {
@@ -1682,20 +2611,42 @@ Provide a comprehensive tactical video breakdown formatted strictly as valid JSO
   "seoTags": ["keyword1", "keyword2", "keyword3", "keyword4"]
 }`;
 
-    const response = await Promise.race([
-      ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: analysisPrompt,
-        config: {
-          tools: [{ googleSearch: {} }],
-          responseMimeType: 'application/json',
-        },
-      }),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Analysis Timeout')), 14000)),
-    ]);
+    let responseText = '';
+    const analyzeAttempts: Array<{ model: string; withSearch: boolean }> = [];
+    if (isSearchGroundingAvailable() && isModelAvailable('gemini-4-hydrogen')) {
+      analyzeAttempts.push({ model: 'gemini-4-hydrogen', withSearch: true });
+    }
+    if (isModelAvailable('gemini-3.1-flash-lite')) {
+      analyzeAttempts.push({ model: 'gemini-3.1-flash-lite', withSearch: false });
+    }
+    if (analyzeAttempts.length === 0) {
+      analyzeAttempts.push({ model: 'gemini-3.1-flash-lite', withSearch: false });
+    }
+
+    for (const attempt of analyzeAttempts) {
+      try {
+        const response = await Promise.race([
+          ai.models.generateContent({
+            model: attempt.model,
+            contents: analysisPrompt,
+            config: {
+              ...(attempt.withSearch ? { tools: [{ googleSearch: {} }] } : {}),
+              ...(attempt.model === 'gemini-4-hydrogen'
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : {}),
+              responseMimeType: 'application/json',
+            },
+          }),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Analysis Timeout')), 12000)),
+        ]);
+        responseText = response.text?.trim() || '';
+        if (responseText) break;
+      } catch (err: any) {
+        recordGeminiFailure('Link Analyzer', attempt.model, attempt.withSearch, err);
+      }
+    }
 
     let parsedResult: any = null;
-    const responseText = response.text?.trim() || '';
     try {
       parsedResult = JSON.parse(responseText);
     } catch {
@@ -1885,9 +2836,9 @@ app.get('/api/youtube/search', async (req, res) => {
 app.get('/api/health', (_req, res) => {
   res.json({
     status: 'nominal',
-    system: 'AIGPT Core v5.0',
+    system: 'Vayonex Core v5.0',
     capabilities: [
-      'gemini-3.8-live',
+      'gemini-4-live',
       'googleSearch',
       'googleMaps',
       'gemini-3.5-transcribe',
@@ -1915,7 +2866,7 @@ async function startServer() {
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`AIGPT core online with WebSocket Live API at http://0.0.0.0:${PORT}`);
+    console.log(`Vayonex core online with WebSocket Live API at http://0.0.0.0:${PORT}`);
   });
 }
 

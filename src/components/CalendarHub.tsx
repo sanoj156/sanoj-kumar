@@ -66,7 +66,7 @@ export const CalendarHub: React.FC<CalendarHubProps> = ({
       setEvents(data);
     } catch (err: any) {
       console.error('Error fetching calendar events:', err);
-      setError(err.message || 'Failed to sync with Google Calendar.');
+      setError(err.message || 'Failed to sync with Cloud Calendar.');
     } finally {
       setIsLoading(false);
     }
@@ -105,7 +105,7 @@ export const CalendarHub: React.FC<CalendarHubProps> = ({
     setConfirmModal({
       isOpen: true,
       title: 'Schedule Calendar Event',
-      message: 'Authorize AIGPT to create this event in your primary Google Calendar?',
+      message: 'Authorize Vayonex to create this event in your primary Calendar?',
       details: [
         { label: 'Event Title', value: newTitle },
         { label: 'Start Time', value: `${newDate} at ${newStartTime}` },
@@ -140,7 +140,7 @@ export const CalendarHub: React.FC<CalendarHubProps> = ({
     setConfirmModal({
       isOpen: true,
       title: 'Delete Calendar Event',
-      message: `Are you sure you want to permanently delete "${event.summary}" from your Google Calendar?`,
+      message: `Are you sure you want to permanently delete "${event.summary}" from your Calendar?`,
       details: [
         { label: 'Event', value: event.summary },
         { label: 'Event ID', value: event.id },
@@ -171,7 +171,7 @@ export const CalendarHub: React.FC<CalendarHubProps> = ({
           </div>
           <div>
             <div className="text-xs font-mono-tech text-cyan-400 uppercase tracking-widest">
-              GOOGLE WORKSPACE // PRIMARY CALENDAR
+              CLOUD WORKSPACE // PRIMARY CALENDAR
             </div>
             <div className="font-hud text-lg text-slate-100 uppercase tracking-wider font-semibold">
               Mission Schedule & Agenda
@@ -208,30 +208,17 @@ export const CalendarHub: React.FC<CalendarHubProps> = ({
                 target="_blank"
                 rel="noreferrer"
                 className="p-2 rounded bg-slate-800 text-slate-400 hover:text-cyan-300 border border-slate-700"
-                title="Open Google Calendar in new tab"
+                title="Open Calendar in new tab"
               >
                 <ExternalLink className="w-4 h-4" />
               </a>
             </>
           ) : (
-            /* Official Google Sign-In Button */
             <button
               onClick={handleGoogleLogin}
-              className="gsi-material-button"
+              className="px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-hud text-xs uppercase font-bold transition-all shadow-lg shadow-cyan-500/20"
             >
-              <div className="gsi-material-button-state"></div>
-              <div className="gsi-material-button-content-wrapper">
-                <div className="gsi-material-button-icon">
-                  <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style={{ display: 'block' }}>
-                    <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"></path>
-                    <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"></path>
-                    <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"></path>
-                    <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"></path>
-                    <path fill="none" d="M0 0h48v48H0z"></path>
-                  </svg>
-                </div>
-                <span className="gsi-material-button-contents">Sign in with Google</span>
-              </div>
+              Connect Calendar Account
             </button>
           )}
         </div>
@@ -249,27 +236,15 @@ export const CalendarHub: React.FC<CalendarHubProps> = ({
       {!isAuthenticated ? (
         <div className="p-12 text-center rounded-lg bg-slate-900/60 border border-cyan-500/20 space-y-4">
           <CalendarIcon className="w-12 h-12 text-cyan-400 mx-auto opacity-70" />
-          <h3 className="font-hud text-lg text-slate-100 uppercase">Google Calendar Authentication Required</h3>
+          <h3 className="font-hud text-lg text-slate-100 uppercase">Calendar Account Authentication Required</h3>
           <p className="text-sm text-slate-400 max-w-md mx-auto">
-            Authorize AIGPT with your Google account to synchronize your real calendar events, check your daily itinerary, and schedule meetings via voice.
+            Authorize Vayonex with your workspace account to synchronize your real calendar events, check your daily itinerary, and schedule meetings via voice.
           </p>
           <button
             onClick={handleGoogleLogin}
-            className="gsi-material-button mt-4"
+            className="mt-4 px-5 py-2.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-hud text-xs uppercase font-bold transition-all shadow-lg shadow-cyan-500/20"
           >
-            <div className="gsi-material-button-state"></div>
-            <div className="gsi-material-button-content-wrapper">
-              <div className="gsi-material-button-icon">
-                <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style={{ display: 'block' }}>
-                  <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"></path>
-                  <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"></path>
-                  <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"></path>
-                  <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"></path>
-                  <path fill="none" d="M0 0h48v48H0z"></path>
-                </svg>
-              </div>
-              <span className="gsi-material-button-contents">Sign in with Google</span>
-            </div>
+            Connect Account
           </button>
         </div>
       ) : (
@@ -448,12 +423,12 @@ export const CalendarHub: React.FC<CalendarHubProps> = ({
       {/* Voice Prompt Suggestions */}
       {onVoiceCommandHint && (
         <div className="p-3 bg-slate-950/60 rounded border border-cyan-500/15 flex items-center justify-between text-xs font-mono-tech text-slate-400">
-          <span className="text-cyan-400 uppercase">Jarvis Calendar Commands:</span>
+          <span className="text-cyan-400 uppercase">Vayonex Calendar Commands:</span>
           <div className="flex flex-wrap gap-2">
             {[
-              "Jarvis, what's on my calendar today?",
-              'Jarvis, check my schedule for tomorrow',
-              'Jarvis, schedule meeting with Bruce Banner at 4 PM',
+              "Vayonex, what's on my calendar today?",
+              'Vayonex, check my schedule for tomorrow',
+              'Vayonex, schedule a meeting at 4 PM',
             ].map((cmd, i) => (
               <button
                 key={i}

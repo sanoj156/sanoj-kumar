@@ -122,8 +122,8 @@ export interface JarvisMessage {
 }
 
 export type GeminiModelTier = 
-  | 'gemini-3.8-live'
-  | 'gemini-3.8-flash'
+  | 'gemini-4-live'
+  | 'gemini-4-hydrogen'
   | 'gemini-3.1-flash-lite'
   | 'gemini-4-argon'
   | 'gemini-3.5-transcribe';

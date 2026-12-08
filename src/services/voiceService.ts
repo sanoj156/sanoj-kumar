@@ -7,80 +7,116 @@ class JarvisVoiceService {
   private recognition: any = null;
   private isListening: boolean = false;
   private isSpeaking: boolean = false;
-  private isExplicitlyStopped: boolean = false; // User clicked Stop Mic manually
+  private isExplicitlyStopped: boolean = true; // Never hijack mic until user explicitly starts listening
   private currentAudio: HTMLAudioElement | null = null;
   private voiceMode: VoiceMode = 'browser-speech';
   private selectedBrowserVoice: SpeechSynthesisVoice | null = null;
   private speechLang: SpeechLang = 'en-IN'; // Default to Indian English / Hinglish
-  private isBackgroundMode: boolean = true; // Auto-listen in background continuously
-  private isAutoConversationMode: boolean = true; // True hands-free continuous loop
+  private isBackgroundMode: boolean = false; // User-controlled opt-in continuous listening
+  private isAutoConversationMode: boolean = false; // User-controlled hands-free loop
   private isQuietMode: boolean = false; // Quiet/Sleep mode (stops vocal output until wake up)
+  private externalSessionActive: boolean = false; // True when Live Voice holds microphone
+  private micPermissionDenied: boolean = false; // Stop restart loops if browser blocks mic permission
   private onTranscriptCallback: ((transcript: string, isFinal: boolean) => void) | null = null;
   private onStateChangeCallback: ((state: { isListening: boolean; isSpeaking: boolean; isAutoConversation: boolean; isQuietMode: boolean }) => void) | null = null;
   private silenceTimer: any = null;
   private restartTimeout: any = null;
-  private backgroundWatchdogTimer: any = null;
+  private pendingInterimText: string = '';
+  private speechKeepAliveTimer: any = null;
+  private activeSpeechToken: number = 0;
+  private lastStartTimestamp: number = 0;
+  private rapidEndCount: number = 0;
 
   constructor() {
     this.initRecognition();
     this.initBrowserVoices();
-    this.startBackgroundWatchdog();
   }
 
-  private startBackgroundWatchdog() {
-    if (typeof window === 'undefined') return;
-
-    // Visibility change handler: preserve continuous background voice recognition
-    document.addEventListener('visibilitychange', () => {
-      if (this.isBackgroundMode && !this.isExplicitlyStopped && !this.isSpeaking) {
-        if (!this.isListening) {
-          this.startListening();
+  public pauseForExternalSession(paused: boolean) {
+    this.externalSessionActive = paused;
+    if (paused) {
+      if (this.silenceTimer) {
+        clearTimeout(this.silenceTimer);
+        this.silenceTimer = null;
+      }
+      if (this.restartTimeout) {
+        clearTimeout(this.restartTimeout);
+        this.restartTimeout = null;
+      }
+      this.pendingInterimText = '';
+      if (this.recognition) {
+        try {
+          this.recognition.abort();
+        } catch {
+          try {
+            this.recognition.stop();
+          } catch {}
         }
       }
-    });
-
-    // Background Watchdog: every 3.5s, ensure recognition is running if auto-listening is enabled
-    if (this.backgroundWatchdogTimer) clearInterval(this.backgroundWatchdogTimer);
-    this.backgroundWatchdogTimer = setInterval(() => {
+      this.isListening = false;
+      this.notifyState();
+    } else {
       if (
-        this.isBackgroundMode &&
-        this.isAutoConversationMode &&
+        (this.isBackgroundMode || this.isAutoConversationMode) &&
         !this.isExplicitlyStopped &&
         !this.isSpeaking &&
-        !this.isListening
+        !this.micPermissionDenied
       ) {
-        try {
-          this.startListening();
-        } catch {}
+        setTimeout(() => {
+          if (
+            !this.externalSessionActive &&
+            !this.isExplicitlyStopped &&
+            !this.isSpeaking
+          ) {
+            this.startListening(true);
+          }
+        }, 350);
       }
-    }, 3500);
+    }
+  }
+
+  private pickVoiceForLang(lang: SpeechLang): SpeechSynthesisVoice | null {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+    const voices = window.speechSynthesis.getVoices();
+    if (!voices || voices.length === 0) return this.selectedBrowserVoice;
+
+    if (lang === 'hi-IN') {
+      return (
+        voices.find((v) => v.lang.toLowerCase().startsWith('hi')) ||
+        voices.find((v) => v.lang.toLowerCase().includes('in')) ||
+        voices.find((v) => v.lang.startsWith('en')) ||
+        voices[0]
+      );
+    }
+
+    if (lang === 'en-US') {
+      return (
+        voices.find((v) => v.lang.toLowerCase() === 'en-us' && /natural|samantha|aria|guy|alex|david|zira/i.test(v.name)) ||
+        voices.find((v) => v.lang.toLowerCase() === 'en-us') ||
+        voices.find((v) => v.lang.startsWith('en')) ||
+        voices[0]
+      );
+    }
+
+    // en-IN default: natural Indian English or crisp English voice
+    return (
+      voices.find(
+        (v) =>
+          v.lang.toLowerCase().includes('en-in') ||
+          v.name.toLowerCase().includes('india') ||
+          v.name.toLowerCase().includes('rishi') ||
+          v.name.toLowerCase().includes('neerja')
+      ) ||
+      voices.find((v) => v.lang.toLowerCase().includes('en-gb') || v.lang.toLowerCase().includes('en-us')) ||
+      voices.find((v) => v.lang.startsWith('en')) ||
+      voices[0]
+    );
   }
 
   private initBrowserVoices() {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       const loadVoices = () => {
-        const voices = window.speechSynthesis.getVoices();
-        // Indian English / Hindi voice for clean natural Hinglish pronunciation
-        const hinglishVoice = voices.find(
-          (v) =>
-            v.lang.toLowerCase().includes('in') ||
-            v.lang.toLowerCase().includes('hi') ||
-            v.name.toLowerCase().includes('india') ||
-            v.name.toLowerCase().includes('hindi') ||
-            v.name.toLowerCase().includes('rishi') ||
-            v.name.toLowerCase().includes('neerja')
-        );
-
-        const britishVoice = voices.find(
-          (v) =>
-            v.lang.toLowerCase().includes('gb') ||
-            v.name.toLowerCase().includes('british') ||
-            v.name.toLowerCase().includes('daniel') ||
-            v.name.toLowerCase().includes('george')
-        );
-
-        this.selectedBrowserVoice =
-          hinglishVoice || britishVoice || voices.find((v) => v.lang.startsWith('en')) || null;
+        this.selectedBrowserVoice = this.pickVoiceForLang(this.speechLang);
       };
 
       loadVoices();
@@ -106,58 +142,106 @@ class JarvisVoiceService {
       this.recognition.lang = this.speechLang;
 
       this.recognition.onstart = () => {
-        this.isListening = true;
-        this.isExplicitlyStopped = false;
-        this.notifyState();
-      };
-
-      this.recognition.onend = () => {
-        // If explicitly stopped by user, DO NOT resurrect
-        if (this.isExplicitlyStopped) {
+        if (this.isExplicitlyStopped || this.externalSessionActive) {
+          try {
+            this.recognition.abort();
+          } catch {}
           this.isListening = false;
           this.notifyState();
           return;
         }
+        this.lastStartTimestamp = Date.now();
+        this.isListening = true;
+        this.notifyState();
+      };
 
-        // Continuous background listening mode: auto-restart smoothly unless speaking
+      this.recognition.onend = () => {
+        const ranMs = Date.now() - this.lastStartTimestamp;
+        if (ranMs < 900) {
+          this.rapidEndCount++;
+        } else {
+          this.rapidEndCount = 0;
+        }
+
+        // Flush any spoken interim transcript if recognition ended cleanly before isFinal arrived
+        const leftover = this.pendingInterimText.trim();
+        this.pendingInterimText = '';
+        if (this.silenceTimer) {
+          clearTimeout(this.silenceTimer);
+          this.silenceTimer = null;
+        }
+        if (
+          leftover.length >= 2 &&
+          this.onTranscriptCallback &&
+          !this.isSpeaking &&
+          !this.isExplicitlyStopped &&
+          !this.externalSessionActive
+        ) {
+          this.onTranscriptCallback(leftover, true);
+        }
+
+        // If stopped, external session active, or failing rapidly: stay OFF cleanly (no ON/OFF flicker!)
+        if (
+          this.isExplicitlyStopped ||
+          this.externalSessionActive ||
+          this.micPermissionDenied ||
+          this.rapidEndCount >= 2
+        ) {
+          this.isListening = false;
+          if (this.rapidEndCount >= 2) {
+            this.isExplicitlyStopped = true;
+          }
+          this.notifyState();
+          return;
+        }
+
+        // Continuous listening mode: only auto-restart if user explicitly enabled it and is not speaking
         if ((this.isBackgroundMode || this.isAutoConversationMode) && !this.isSpeaking) {
           if (this.restartTimeout) clearTimeout(this.restartTimeout);
           this.restartTimeout = setTimeout(() => {
             try {
-              if (!this.isExplicitlyStopped && (this.isBackgroundMode || this.isAutoConversationMode) && !this.isSpeaking) {
+              if (
+                !this.isExplicitlyStopped &&
+                !this.externalSessionActive &&
+                (this.isBackgroundMode || this.isAutoConversationMode) &&
+                !this.isSpeaking
+              ) {
                 this.recognition.start();
-                this.isListening = true;
-                this.notifyState();
               }
             } catch {
-              // Ignore if already active
+              this.isListening = false;
+              this.notifyState();
             }
-          }, 200);
+          }, 300);
         } else {
           this.isListening = false;
+          this.isExplicitlyStopped = true;
           this.notifyState();
         }
       };
 
       this.recognition.onerror = (event: any) => {
-        if (event.error !== 'no-speech' && event.error !== 'aborted') {
-          // If error is network or transient, recover automatically
-          if (this.isBackgroundMode && !this.isExplicitlyStopped && !this.isSpeaking) {
-            setTimeout(() => {
-              try {
-                this.startListening();
-              } catch {}
-            }, 500);
-          } else {
-            this.isListening = false;
-            this.notifyState();
-          }
+        if (event.error === 'not-allowed' || event.error === 'service-not-allowed' || event.error === 'audio-capture') {
+          this.micPermissionDenied = true;
+          this.isExplicitlyStopped = true;
+          this.isListening = false;
+          this.notifyState();
+          return;
+        }
+        if (event.error === 'aborted') {
+          this.isListening = false;
+          this.notifyState();
+          return;
+        }
+        if (event.error !== 'no-speech') {
+          this.isListening = false;
+          this.notifyState();
         }
       };
 
       this.recognition.onresult = (event: any) => {
-        // Ignore mic results if Jarvis is currently speaking (prevents echoing / self-transcribing)
-        if (this.isSpeaking || this.isExplicitlyStopped) return;
+        // Ignore mic results if Vayonex is speaking, stopped, or external session active
+        if (this.isSpeaking || this.isExplicitlyStopped || this.externalSessionActive) return;
 
         let interimTranscript = '';
         let finalTranscript = '';
@@ -173,6 +257,7 @@ class JarvisVoiceService {
 
         if (this.onTranscriptCallback) {
           if (finalTranscript.trim()) {
+            this.pendingInterimText = '';
             if (this.silenceTimer) {
               clearTimeout(this.silenceTimer);
               this.silenceTimer = null;
@@ -183,20 +268,24 @@ class JarvisVoiceService {
             }
           } else if (interimTranscript.trim()) {
             const trimmedInterim = interimTranscript.trim();
+            this.pendingInterimText = trimmedInterim;
             this.onTranscriptCallback(trimmedInterim, false);
 
-            // Fast adaptive 1200ms silence debounce: rapid execution without waiting forever!
+            // Fast adaptive 1100ms silence debounce: rapid voice-assistant execution right after user pauses
             if (this.silenceTimer) clearTimeout(this.silenceTimer);
             this.silenceTimer = setTimeout(() => {
+              const committed = this.pendingInterimText.trim();
+              this.pendingInterimText = '';
               if (
                 this.onTranscriptCallback &&
-                trimmedInterim.length >= 2 &&
+                committed.length >= 2 &&
                 !this.isSpeaking &&
-                !this.isExplicitlyStopped
+                !this.isExplicitlyStopped &&
+                !this.externalSessionActive
               ) {
-                this.onTranscriptCallback(trimmedInterim, true);
+                this.onTranscriptCallback(committed, true);
               }
-            }, 1200);
+            }, 1100);
           }
         }
       };
@@ -241,7 +330,7 @@ class JarvisVoiceService {
     this.isBackgroundMode = enabled;
     if (enabled) {
       this.isExplicitlyStopped = false;
-      if (!this.isListening) {
+      if (!this.isListening && !this.externalSessionActive) {
         this.startListening();
       }
     }
@@ -254,7 +343,7 @@ class JarvisVoiceService {
 
   public setBackgroundMode(enabled: boolean) {
     this.isBackgroundMode = enabled;
-    if (enabled && !this.isListening) {
+    if (enabled && !this.isListening && !this.externalSessionActive) {
       this.startListening();
     } else if (!enabled && this.isListening) {
       this.stopListening();
@@ -267,6 +356,7 @@ class JarvisVoiceService {
 
   public setSpeechLang(lang: SpeechLang) {
     this.speechLang = lang;
+    this.selectedBrowserVoice = this.pickVoiceForLang(lang);
     if (this.recognition) {
       this.recognition.lang = lang;
     }
@@ -276,20 +366,35 @@ class JarvisVoiceService {
     return this.speechLang;
   }
 
-  public startListening() {
+  public startListening(silent: boolean = false) {
+    if (this.externalSessionActive) {
+      this.isListening = false;
+      this.notifyState();
+      return;
+    }
+    if (!silent) {
+      this.micPermissionDenied = false;
+      this.rapidEndCount = 0;
+    }
+    if (this.micPermissionDenied) {
+      return;
+    }
     this.isExplicitlyStopped = false;
+    if (this.restartTimeout) {
+      clearTimeout(this.restartTimeout);
+      this.restartTimeout = null;
+    }
     if (!this.recognition) {
       this.initRecognition();
     }
     if (this.recognition && !this.isListening) {
       try {
-        audioFx.playActivation();
+        if (!silent) audioFx.playActivation();
         this.recognition.lang = this.speechLang;
         this.recognition.start();
-        this.isListening = true;
-        this.notifyState();
       } catch {
-        // Safe catch if already started
+        this.isListening = false;
+        this.notifyState();
       }
     }
   }
@@ -298,6 +403,8 @@ class JarvisVoiceService {
     this.isExplicitlyStopped = true;
     this.isBackgroundMode = false;
     this.isAutoConversationMode = false;
+    this.pendingInterimText = '';
+    this.rapidEndCount = 0;
     if (this.silenceTimer) {
       clearTimeout(this.silenceTimer);
       this.silenceTimer = null;
@@ -308,9 +415,11 @@ class JarvisVoiceService {
     }
     if (this.recognition) {
       try {
-        this.recognition.stop();
+        this.recognition.abort();
       } catch {
-        // Safe catch
+        try {
+          this.recognition.stop();
+        } catch {}
       }
     }
     this.isListening = false;
@@ -330,26 +439,89 @@ class JarvisVoiceService {
   }
 
   public stopSpeaking() {
+    this.activeSpeechToken++;
+    if (this.speechKeepAliveTimer) {
+      clearInterval(this.speechKeepAliveTimer);
+      this.speechKeepAliveTimer = null;
+    }
     if (this.currentAudio) {
       this.currentAudio.pause();
       this.currentAudio = null;
     }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
+      try {
+        window.speechSynthesis.cancel();
+      } catch {}
     }
     this.isSpeaking = false;
     this.notifyState();
   }
 
-  // Speak aloud via voice guaranteed
+  private async playNeuralTtsAudio(cleanSpeech: string, voiceName: string, token: number): Promise<boolean> {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 5000);
+
+      const response = await fetch('/api/gemini/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: cleanSpeech.slice(0, 600), voice: voiceName }),
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      if (token !== this.activeSpeechToken) return true;
+
+      if (response.ok) {
+        const data = await response.json();
+        if (data.audio) {
+          const audioUrl = `data:${data.mimeType || 'audio/wav'};base64,${data.audio}`;
+          const audio = new Audio(audioUrl);
+          this.currentAudio = audio;
+
+          return await new Promise<boolean>((resolve) => {
+            const safety = setTimeout(() => {
+              if (this.currentAudio === audio) {
+                audio.pause();
+                this.currentAudio = null;
+              }
+              resolve(true);
+            }, 30000);
+
+            audio.onended = () => {
+              clearTimeout(safety);
+              if (this.currentAudio === audio) this.currentAudio = null;
+              resolve(true);
+            };
+            audio.onerror = () => {
+              clearTimeout(safety);
+              if (this.currentAudio === audio) this.currentAudio = null;
+              resolve(false);
+            };
+            audio.play().catch(() => {
+              clearTimeout(safety);
+              if (this.currentAudio === audio) this.currentAudio = null;
+              resolve(false);
+            });
+          });
+        }
+      }
+    } catch {
+      // Fall through cleanly
+    }
+    return false;
+  }
+
+  // Speak aloud via voice guaranteed (Browser Speech + automatic Neural TTS fallback)
   public async speak(text: string, voiceName: string = 'Puck'): Promise<void> {
     if (!text || !text.trim() || this.isQuietMode) return;
 
     this.stopSpeaking();
+    const myToken = ++this.activeSpeechToken;
     this.isSpeaking = true;
     this.notifyState();
 
-    // Temporarily pause mic so Jarvis doesn't hear his own vocal response
+    // Temporarily pause mic so Vayonex doesn't hear its own vocal response
     if (this.recognition && this.isListening) {
       try {
         this.recognition.stop();
@@ -358,18 +530,40 @@ class JarvisVoiceService {
 
     // Clean text: strip markdown characters (*, #, _, `, URLs)
     const cleanSpeech = text
+      .replace(/```[\s\S]*?```/g, ' Code shown on screen. ')
       .replace(/[*#_`]/g, '')
       .replace(/https?:\/\/\S+/g, 'link')
+      .replace(/\s+/g, ' ')
       .trim();
 
-    const onSpeechFinished = () => {
+    if (!cleanSpeech) {
       this.isSpeaking = false;
       this.notifyState();
-      // Rapid hands-free loop: Resume mic listening in 350ms so conversation continues seamlessly!
-      if ((this.isBackgroundMode || this.isAutoConversationMode) && !this.isExplicitlyStopped) {
+      return;
+    }
+
+    const onSpeechFinished = () => {
+      if (myToken !== this.activeSpeechToken) return;
+      if (this.speechKeepAliveTimer) {
+        clearInterval(this.speechKeepAliveTimer);
+        this.speechKeepAliveTimer = null;
+      }
+      this.isSpeaking = false;
+      this.notifyState();
+      // Rapid hands-free loop: Resume mic listening in 350ms unless stopped/external
+      if (
+        (this.isBackgroundMode || this.isAutoConversationMode) &&
+        !this.isExplicitlyStopped &&
+        !this.externalSessionActive
+      ) {
         setTimeout(() => {
           try {
-            if ((this.isBackgroundMode || this.isAutoConversationMode) && !this.isSpeaking && !this.isExplicitlyStopped) {
+            if (
+              (this.isBackgroundMode || this.isAutoConversationMode) &&
+              !this.isSpeaking &&
+              !this.isExplicitlyStopped &&
+              !this.externalSessionActive
+            ) {
               this.recognition?.start();
               this.isListening = true;
               this.notifyState();
@@ -379,89 +573,113 @@ class JarvisVoiceService {
       }
     };
 
-    // If Gemini TTS is explicitly chosen, try it with timeout
+    // If Neural HD voice is explicitly chosen, try server TTS first
     if (this.voiceMode === 'gemini-tts') {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 3500);
-
-        const response = await fetch('/api/gemini/tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: cleanSpeech, voice: voiceName }),
-          signal: controller.signal,
-        });
-        clearTimeout(timeoutId);
-
-        if (response.ok) {
-          const data = await response.json();
-          if (data.audio) {
-            const audioUrl = `data:${data.mimeType || 'audio/wav'};base64,${data.audio}`;
-            const audio = new Audio(audioUrl);
-            this.currentAudio = audio;
-
-            return new Promise((resolve) => {
-              audio.onended = () => {
-                this.currentAudio = null;
-                onSpeechFinished();
-                resolve();
-              };
-              audio.onerror = () => {
-                this.fallbackBrowserSpeak(cleanSpeech, onSpeechFinished).then(resolve);
-              };
-              audio.play().catch(() => {
-                this.fallbackBrowserSpeak(cleanSpeech, onSpeechFinished).then(resolve);
-              });
-            });
-          }
-        }
-      } catch {
-        // Fall through to instant browser speech
+      const played = await this.playNeuralTtsAudio(cleanSpeech, voiceName, myToken);
+      if (played) {
+        onSpeechFinished();
+        return;
       }
     }
 
-    // Default fast speech synthesis
-    await this.fallbackBrowserSpeak(cleanSpeech, onSpeechFinished);
+    // Try fast browser SpeechSynthesis first; if Chrome silently fails to start, fall back to Neural TTS audio!
+    const browserSpoke = await this.fallbackBrowserSpeak(cleanSpeech, myToken);
+    if (!browserSpoke && myToken === this.activeSpeechToken) {
+      await this.playNeuralTtsAudio(cleanSpeech, voiceName, myToken);
+    }
+
+    onSpeechFinished();
   }
 
-  private fallbackBrowserSpeak(text: string, onDone?: () => void): Promise<void> {
+  private fallbackBrowserSpeak(text: string, token: number): Promise<boolean> {
     return new Promise((resolve) => {
       if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-        this.isSpeaking = false;
-        this.notifyState();
-        if (onDone) onDone();
-        resolve();
+        resolve(false);
+        return;
       }
 
       try {
-        // Fix Chromium speech synthesis pause bug
         if (window.speechSynthesis.paused) {
           window.speechSynthesis.resume();
         }
         window.speechSynthesis.cancel();
 
-        const utterance = new SpeechSynthesisUtterance(text);
-        if (this.selectedBrowserVoice) {
-          utterance.voice = this.selectedBrowserVoice;
-        }
-        utterance.lang = this.speechLang === 'hi-IN' ? 'hi-IN' : 'en-IN';
-        utterance.pitch = 1.0;
-        utterance.rate = 1.05;
+        // Short 60ms delay after cancel() prevents Chromium's notorious silent speech-drop bug
+        setTimeout(() => {
+          if (token !== this.activeSpeechToken) {
+            resolve(true);
+            return;
+          }
 
-        utterance.onend = () => {
-          if (onDone) onDone();
-          resolve();
-        };
+          try {
+            const utterance = new SpeechSynthesisUtterance(text.slice(0, 750));
+            const chosenVoice = this.pickVoiceForLang(this.speechLang);
+            if (chosenVoice) {
+              utterance.voice = chosenVoice;
+              this.selectedBrowserVoice = chosenVoice;
+            }
+            utterance.lang = this.speechLang;
+            utterance.pitch = 1.0;
+            utterance.rate = 1.04;
 
-        utterance.onerror = () => {
-          if (onDone) onDone();
-          resolve();
-        };
+            let started = false;
+            let settled = false;
 
-        window.speechSynthesis.speak(utterance);
+            const finish = (ok: boolean) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(startWatchdog);
+              clearTimeout(maxDurationGuard);
+              if (this.speechKeepAliveTimer) {
+                clearInterval(this.speechKeepAliveTimer);
+                this.speechKeepAliveTimer = null;
+              }
+              resolve(ok);
+            };
+
+            // If browser speechSynthesis never starts within 1100ms, fall back to Neural TTS WAV audio
+            const startWatchdog = setTimeout(() => {
+              if (!started && !window.speechSynthesis.speaking) {
+                try {
+                  window.speechSynthesis.cancel();
+                } catch {}
+                finish(false);
+              }
+            }, 1100);
+
+            // Prevent stuck speaking state if browser drops onend
+            const maxDurationGuard = setTimeout(() => {
+              finish(started);
+            }, Math.max(8000, Math.min(35000, text.length * 110)));
+
+            utterance.onstart = () => {
+              started = true;
+              clearTimeout(startWatchdog);
+              // Keep Chromium speechSynthesis alive on longer utterances
+              if (this.speechKeepAliveTimer) clearInterval(this.speechKeepAliveTimer);
+              this.speechKeepAliveTimer = setInterval(() => {
+                if (window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
+                  window.speechSynthesis.pause();
+                  window.speechSynthesis.resume();
+                }
+              }, 10000);
+            };
+
+            utterance.onend = () => {
+              finish(true);
+            };
+
+            utterance.onerror = () => {
+              finish(started);
+            };
+
+            window.speechSynthesis.speak(utterance);
+          } catch {
+            resolve(false);
+          }
+        }, 60);
       } catch {
-        if (onDone) onDone();
-        resolve();
+        resolve(false);
       }
     });
   }

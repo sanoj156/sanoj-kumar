@@ -480,7 +480,7 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
                     onClick={handleConnectGoogle}
                     className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white font-hud text-xs uppercase font-bold"
                   >
-                    Sign in with Google
+                    Connect Music Account
                   </button>
                 </div>
               ) : isLoadingLibrary ? (
@@ -590,10 +590,10 @@ export const YouTubeHub: React.FC<YouTubeHubProps> = ({
           <span className="text-cyan-400 uppercase font-semibold">Voice Playback Directives:</span>
           <div className="flex flex-wrap gap-2">
             {[
-              'Jarvis play Kesariya song',
-              'Jarvis play Believer',
-              'Jarvis play AC/DC on YouTube',
-              'Jarvis ye specific song play karo',
+              'Vayonex, play Kesariya song',
+              'Vayonex, play Believer',
+              'Vayonex, play AC/DC on YouTube',
+              'Vayonex, play trending music hits',
             ].map((cmd, i) => (
               <button
                 key={i}

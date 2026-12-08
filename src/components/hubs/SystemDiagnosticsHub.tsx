@@ -72,14 +72,14 @@ export const SystemDiagnosticsHub: React.FC = () => {
 
   // Artificial Brain Neural Nodes
   const [brainNodes, setBrainNodes] = useState<BrainNode[]>([
-    { id: 'n1', name: 'Frontal Cortex', role: 'Executive Decisions & Hinglish NLP', x: 200, y: 80, activity: 94, status: 'optimal', color: '#06b6d4' },
+    { id: 'n1', name: 'Frontal Cortex', role: 'Executive Decisions & Multilingual NLP', x: 200, y: 80, activity: 94, status: 'optimal', color: '#06b6d4' },
     { id: 'n2', name: 'Temporal Lobe', role: 'Audio In/Out & Speech Synthesis', x: 120, y: 150, activity: 88, status: 'optimal', color: '#10b981' },
     { id: 'n3', name: 'Parietal Lobe', role: 'Smart Home & Spatial Telemetry', x: 280, y: 140, activity: 76, status: 'optimal', color: '#3b82f6' },
     { id: 'n4', name: 'Occipital Node', role: 'Visual Sensors & Optical HUD', x: 200, y: 220, activity: 82, status: 'optimal', color: '#8b5cf6' },
     { id: 'n5', name: 'Limbic Core', role: 'Voice Persona & Wit Matrix', x: 200, y: 150, activity: 96, status: 'high', color: '#ec4899' },
     { id: 'n6', name: 'Cerebellum Gateway', role: 'Motor Skills & Background Execution', x: 200, y: 290, activity: 79, status: 'optimal', color: '#f59e0b' },
-    { id: 'n7', name: 'Left Synapse Hub', role: 'Google Workspace & Mail Relay', x: 90, y: 220, activity: 85, status: 'optimal', color: '#14b8a6' },
-    { id: 'n8', name: 'Right Synapse Hub', role: 'Search & Maps Grounding Index', x: 310, y: 220, activity: 91, status: 'optimal', color: '#6366f1' },
+    { id: 'n7', name: 'Left Synapse Hub', role: 'Cloud Workspace & Mail Relay', x: 90, y: 220, activity: 85, status: 'optimal', color: '#14b8a6' },
+    { id: 'n8', name: 'Right Synapse Hub', role: 'Live Web & Spatial Index', x: 310, y: 220, activity: 91, status: 'optimal', color: '#6366f1' },
   ]);
 
   // Live telemetry pulse
@@ -148,7 +148,7 @@ export const SystemDiagnosticsHub: React.FC = () => {
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
             </div>
             <h2 className="font-hud text-xl text-slate-100 font-bold uppercase tracking-wider">
-              J.A.R.V.I.S. Artificial Brain & Performance Matrix
+              Vayonex Artificial Brain & Performance Matrix
             </h2>
           </div>
         </div>

@@ -134,11 +134,11 @@ export const FacebookHub: React.FC<FacebookHubProps> = ({ onVoiceCommandHint }) 
       {/* Voice Prompt Suggestions */}
       {onVoiceCommandHint && (
         <div className="p-3 bg-slate-950/60 rounded border border-cyan-500/15 flex items-center justify-between text-xs font-mono-tech text-slate-400">
-          <span className="text-cyan-400 uppercase">Jarvis Facebook Commands:</span>
+          <span className="text-cyan-400 uppercase">Vayonex Facebook Commands:</span>
           <div className="flex flex-wrap gap-2">
             {[
-              'Jarvis, open Facebook',
-              'Jarvis, check social feed status',
+              'Vayonex, open Facebook',
+              'Vayonex, check social feed status',
             ].map((cmd, i) => (
               <button
                 key={i}

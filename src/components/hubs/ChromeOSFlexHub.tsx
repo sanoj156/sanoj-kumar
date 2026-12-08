@@ -65,7 +65,7 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
   const [apps, setApps] = useState<ChromeOSApp[]>([
     {
       id: 'chrome',
-      name: 'Google Chrome',
+      name: 'Web Browser',
       category: 'workspace',
       icon: 'Globe',
       description: 'Fast, secure, cloud-first web browser with tab sync and bookmarks.',
@@ -75,7 +75,7 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
     },
     {
       id: 'googleads',
-      name: 'Google Ads & Ad Manager',
+      name: 'Ad Campaign Manager',
       category: 'workspace',
       icon: 'Zap',
       description: 'PPC ad campaigns, keyword performance, conversions, and ad spend telemetry.',
@@ -85,7 +85,7 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
     },
     {
       id: 'gmail',
-      name: 'Gmail',
+      name: 'Cloud Mail',
       category: 'communication',
       icon: 'Mail',
       description: 'Full-featured email communications relay with smart spam protection.',
@@ -95,7 +95,7 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
     },
     {
       id: 'messages',
-      name: 'Google Messages (SMS/Text)',
+      name: 'Messages (SMS/Text)',
       category: 'communication',
       icon: 'MessageSquare',
       description: 'Real-time text & SMS messaging synced directly with your phone.',
@@ -105,7 +105,7 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
     },
     {
       id: 'calendar',
-      name: 'Google Calendar',
+      name: 'Cloud Calendar',
       category: 'workspace',
       icon: 'Calendar',
       description: 'Schedule meetings, view daily itinerary, and set reminders.',
@@ -118,13 +118,13 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
       name: 'Files App',
       category: 'utilities',
       icon: 'Folder',
-      description: 'Chrome OS native file manager: Google Drive, Downloads, and Linux.',
+      description: 'Cloud OS native file manager: Cloud Drive, Downloads, and Linux.',
       webUrl: 'https://drive.google.com/',
       isConnected: true,
     },
     {
       id: 'docs',
-      name: 'Google Docs',
+      name: 'Cloud Docs',
       category: 'workspace',
       icon: 'FileText',
       description: 'Cloud document processor for reports, drafting, and notes.',
@@ -133,7 +133,7 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
     },
     {
       id: 'sheets',
-      name: 'Google Sheets',
+      name: 'Cloud Sheets',
       category: 'workspace',
       icon: 'Table',
       description: 'Collaborative spreadsheets, charts, formulas, and telemetry logs.',
@@ -142,16 +142,16 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
     },
     {
       id: 'slides',
-      name: 'Google Slides',
+      name: 'Cloud Slides',
       category: 'workspace',
       icon: 'Presentation',
-      description: 'Presentation deck creator for Stark R&D briefings.',
+      description: 'Presentation deck creator for executive briefings.',
       webUrl: 'https://slides.google.com/',
       isConnected: true,
     },
     {
       id: 'keep',
-      name: 'Google Keep',
+      name: 'Quick Notes',
       category: 'workspace',
       icon: 'CheckSquare',
       description: 'Fast sticky notes, to-do checklists, and voice memo scratchpad.',
@@ -160,7 +160,7 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
     },
     {
       id: 'meet',
-      name: 'Google Meet',
+      name: 'Video Meet',
       category: 'communication',
       icon: 'Video',
       description: 'Secure enterprise video conferencing with high-definition audio.',
@@ -169,7 +169,7 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
     },
     {
       id: 'maps',
-      name: 'Google Maps',
+      name: 'World Maps',
       category: 'utilities',
       icon: 'MapPin',
       description: 'Satellite navigation, traffic conditions, and local place discovery.',
@@ -181,13 +181,13 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
       name: 'YouTube & Music',
       category: 'media',
       icon: 'Youtube',
-      description: 'Streaming video hub and YouTube Music background audio.',
+      description: 'Streaming video hub and background music playback.',
       webUrl: 'https://youtube.com/',
       isConnected: true,
     },
     {
       id: 'photos',
-      name: 'Google Photos',
+      name: 'Cloud Photos',
       category: 'media',
       icon: 'Image',
       description: 'Cloud backup, automated albums, and high-res image visualizer.',
@@ -418,7 +418,7 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
     notificationService.setVoiceAlertsEnabled(next);
     audioFx.playClick();
     if (next) {
-      voiceService.speak("Jarvis vocal alerts enable ho gaye hain. Ab koi bhi message ya mail aane par main aapko aawaz se notify karoonga.");
+      voiceService.speak("Vayonex voice alerts are now enabled. I will notify you aloud whenever a new message or email arrives.");
     }
   };
 
@@ -432,18 +432,18 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
     let output = '';
     const lower = cmd.toLowerCase();
     if (lower === 'clear') {
-      setTerminalLines(['crostini@stark-tower:~$ ']);
+      setTerminalLines(['crostini@vayonex-os:~$ ']);
       return;
     } else if (lower === 'ls' || lower === 'ls -la') {
-      output = 'total 48\ndrwxr-xr-x 4 crostini crostini 4096 Oct 29 12:40 .\ndrwxr-xr-x 3 root     root     4096 Oct 29 10:00 ..\n-rw-r--r-- 1 crostini crostini  220 Oct 29 10:00 .bash_logout\n-rw-r--r-- 1 crostini crostini 3526 Oct 29 10:00 .bashrc\ndrwxr-xr-x 2 crostini crostini 4096 Oct 29 11:20 arc_reactor_logs\n-rwxr-xr-x 1 crostini crostini 8912 Oct 29 12:40 jarvis_core.bin';
+      output = 'total 48\ndrwxr-xr-x 4 crostini crostini 4096 Oct 29 12:40 .\ndrwxr-xr-x 3 root     root     4096 Oct 29 10:00 ..\n-rw-r--r-- 1 crostini crostini  220 Oct 29 10:00 .bash_logout\n-rw-r--r-- 1 crostini crostini 3526 Oct 29 10:00 .bashrc\ndrwxr-xr-x 2 crostini crostini 4096 Oct 29 11:20 neural_logs\n-rwxr-xr-x 1 crostini crostini 8912 Oct 29 12:40 vayonex_core.bin';
     } else if (lower.startsWith('echo ')) {
       output = cmd.slice(5);
     } else if (lower === 'whoami') {
-      output = 'crostini (Tony Stark Admin)';
+      output = 'crostini (Vayonex Admin)';
     } else if (lower === 'date') {
       output = new Date().toUTCString();
     } else if (lower.includes('ping')) {
-      output = 'PING google.com (142.250.190.46) 56(84) bytes of data.\n64 bytes from lga34s36-in-f14.1e100.net: icmp_seq=1 ttl=118 time=4.12 ms\n64 bytes from lga34s36-in-f14.1e100.net: icmp_seq=2 ttl=118 time=4.08 ms';
+      output = 'PING cloud-relay.net (142.250.190.46) 56(84) bytes of data.\n64 bytes from cloud-relay: icmp_seq=1 ttl=118 time=4.12 ms\n64 bytes from cloud-relay: icmp_seq=2 ttl=118 time=4.08 ms';
     } else {
       output = `crostini: command executed successfully: ${cmd}`;
     }
@@ -654,7 +654,7 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
               Live Inbound Notification Simulator
             </div>
             <p className="text-[11px] text-slate-400">
-              Koi bhi message, mail, ya text aane par Jarvis automatically bolkar notify karta hai. Test it below:
+              Koi bhi message, mail, ya text aane par Vayonex automatically bolkar notify karta hai. Test it below:
             </p>
           </div>
         </div>
@@ -719,7 +719,7 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
           <div className="max-h-64 overflow-y-auto space-y-2 pr-1">
             {notifications.length === 0 ? (
               <div className="text-center py-6 text-slate-500">
-                Koi naya notification nahi hai. Sabhi channels clear hain, Sir.
+                No new notifications. All channels are clear.
               </div>
             ) : (
               notifications.map((n) => (
@@ -748,10 +748,10 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
                   <div className="flex items-center gap-2">
                     <button
                       onClick={() => {
-                        voiceService.speak(`Sir, ${n.sender} ne kaha: ${n.preview}`);
+                        voiceService.speak(`New message from ${n.sender}: ${n.preview}`);
                       }}
                       className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-cyan-400"
-                      title="Speak with Jarvis voice"
+                      title="Speak with Vayonex voice"
                     >
                       <Volume2 className="w-3.5 h-3.5" />
                     </button>
@@ -825,11 +825,11 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
             <div className="flex items-center gap-2 overflow-x-auto pb-1 text-xs font-mono-tech">
               {[
                 { id: 'all', label: 'All Apps' },
-                { id: 'workspace', label: 'Google Workspace & Ads' },
-                { id: 'communication', label: 'Communication (Gmail/Messages)' },
+                { id: 'workspace', label: 'Cloud Workspace & Ads' },
+                { id: 'communication', label: 'Communication (Mail/Messages)' },
                 { id: 'utilities', label: 'Utilities & Camera' },
                 { id: 'media', label: 'Media & Creation' },
-                { id: 'system', label: 'Chrome OS System' },
+                { id: 'system', label: 'Cloud OS System' },
                 { id: 'linux', label: 'Linux (Crostini)' },
               ].map((cat) => (
                 <button
@@ -942,7 +942,7 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
               </div>
               <div>
                 <div className="text-[11px] font-mono-tech text-red-400 uppercase tracking-widest flex items-center gap-2">
-                  <span>GEMINI MULTI-MODAL INTELLIGENCE ENGINE</span>
+                  <span>VAYONEX MULTI-MODAL INTELLIGENCE ENGINE</span>
                   <span className="w-1.5 h-1.5 rounded-full bg-red-400 animate-pulse" />
                 </div>
                 <h3 className="font-hud text-lg text-slate-100 font-bold uppercase tracking-wider">
@@ -952,7 +952,7 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
             </div>
 
             <span className="px-3 py-1 rounded-lg bg-red-950 text-red-300 border border-red-500/30 font-mono-tech text-xs">
-              POWERED BY GEMINI 3.8 FLASH
+              POWERED BY VAYONEX NEURAL CORE
             </span>
           </div>
 
@@ -987,10 +987,10 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
             <div className="flex flex-wrap items-center gap-2 text-xs font-mono-tech text-slate-400 pt-1">
               <span className="text-[11px] text-slate-500 uppercase">Quick Presets:</span>
               {[
-                { label: 'Video: Stark Nanotech Keynote', url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' },
-                { label: 'Video: Gemini 3.8 AI Architecture', url: 'https://www.youtube.com/watch?v=wsIG9i56R7c' },
+                { label: 'Video: Next-Gen Tech Keynote', url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' },
+                { label: 'Video: Modern AI Architecture', url: 'https://www.youtube.com/watch?v=wsIG9i56R7c' },
                 { label: 'Channel: MKBHD Tech Strategy', url: 'https://www.youtube.com/@mkbhd' },
-                { label: 'Channel: Google Developers', url: 'https://www.youtube.com/@GoogleDevelopers' },
+                { label: 'Channel: Developer Conference', url: 'https://www.youtube.com/@GoogleDevelopers' },
               ].map((sample, idx) => (
                 <button
                   key={idx}
@@ -1015,7 +1015,7 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
                 Deconstructing YouTube Metadata, Transcript & Strategy Vectors...
               </div>
               <p className="text-xs font-mono-tech text-slate-400">
-                Consulting Google Search live index and evaluating content engagement metrics.
+                Consulting live web research index and evaluating content engagement metrics.
               </p>
             </div>
           )}
@@ -1056,10 +1056,10 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
                       }
                     }}
                     className="px-3 py-1.5 rounded-lg bg-red-950 hover:bg-red-900 text-red-300 border border-red-500/30 text-xs flex items-center gap-1.5 transition-colors"
-                    title="Speak analysis with Jarvis Voice"
+                    title="Speak analysis with Vayonex Voice"
                   >
                     <Volume2 className="w-3.5 h-3.5" />
-                    <span>Listen via Jarvis</span>
+                    <span>Listen via Vayonex</span>
                   </button>
 
                   <a
@@ -1409,7 +1409,7 @@ export const ChromeOSFlexHub: React.FC<ChromeOSFlexHubProps> = ({
                     {[
                       { name: 'My Files', items: '14 items', icon: Folder },
                       { name: 'Downloads', items: '6 items', icon: Folder },
-                      { name: 'Google Drive', items: 'Cloud Synced', icon: Globe },
+                      { name: 'Cloud Drive', items: 'Cloud Synced', icon: Globe },
                       { name: 'Linux Files', items: 'Debian Root', icon: Terminal },
                     ].map((f, i) => {
                       const Icon = f.icon;

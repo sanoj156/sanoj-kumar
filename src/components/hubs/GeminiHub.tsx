@@ -54,16 +54,16 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
     {
       id: 'init_1',
       sender: 'model',
-      text: 'Good day Sir! Main AIGPT hoon. Live Google Search active hai — aapka har sawaal real-time Google par check hoga! Kuch bhi poochiye.',
+      text: 'Welcome to Vayonex Neural Core. Live web research and spatial grounding are active. Ask any question to begin.',
       timestamp: new Date(),
-      modelUsed: 'gemini-4-hydrogen',
+      modelUsed: 'Vayonex Neural Core',
       groundingType: 'search',
       sources: [],
     },
   ]);
   const [inputText, setInputText] = useState('');
   const [selectedMode, setSelectedMode] = useState<GroundingMode>('search');
-  const [selectedModel, setSelectedModel] = useState<GeminiModelTier>('gemini-3.8-flash');
+  const [selectedModel, setSelectedModel] = useState<GeminiModelTier>('gemini-4-hydrogen');
   const [isLoading, setIsLoading] = useState(false);
   const [userLocation, setUserLocation] = useState<{ latitude: number; longitude: number } | null>(null);
   const [locationStatus, setLocationStatus] = useState<string>('Location: Default (San Francisco)');
@@ -135,11 +135,13 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
     const startTime = performance.now();
 
     try {
-      // Map history for multi-turn conversation
-      const historyPayload = messages.map((m) => ({
-        role: m.sender === 'user' ? 'user' : 'model',
-        text: m.text,
-      }));
+      // Map history for multi-turn conversation (exclude initial greeting & error turns)
+      const historyPayload = messages
+        .filter((m) => m.id !== 'init_1' && !m.id.startsWith('err_') && m.text.trim().length > 0)
+        .map((m) => ({
+          role: m.sender === 'user' ? 'user' : 'model',
+          text: m.text,
+        }));
 
       const res = await fetch('/api/gemini/grounded-chat', {
         method: 'POST',
@@ -163,7 +165,7 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
           sender: 'model',
           text: data.text || 'Neural response empty.',
           timestamp: new Date(),
-          modelUsed: data.modelUsed || selectedModel,
+          modelUsed: 'Vayonex Neural Core',
           groundingType: data.groundingType || 'none',
           sources: data.sources || [],
           searchQueries: data.searchQueries || [],
@@ -184,7 +186,7 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
       const errorMsg: ChatMessage = {
         id: 'err_' + Date.now(),
         sender: 'model',
-        text: 'Failed to connect to Gemini backend: ' + err.message,
+        text: 'Failed to connect to Vayonex neural backend: ' + err.message,
         timestamp: new Date(),
         groundingType: 'none',
       };
@@ -285,7 +287,7 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
               setTranscribedText(data.transcript || 'No speech detected in audio.');
               audioFx.playAcknowledge();
             } else {
-              setTranscriptionError('Gemini 3.5 Transcribe failed. Status: ' + res.status);
+              setTranscriptionError('Voice transcription failed. Status: ' + res.status);
             }
           } catch (e: any) {
             setTranscriptionError('Transcription request failed: ' + e.message);
@@ -319,11 +321,11 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
           </div>
           <div>
             <div className="text-[11px] font-mono-tech text-emerald-400 uppercase tracking-widest flex items-center gap-2">
-              <span>GEMINI MULTI-CORE NEURAL MATRIX</span>
+              <span>VAYONEX MULTI-CORE NEURAL MATRIX</span>
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
             </div>
             <div className="font-hud text-xl text-slate-100 uppercase tracking-wider font-bold">
-              Gemini 3.8 Flash & Live Architecture
+              Vayonex Neural Core & Live Voice Engine
             </div>
           </div>
         </div>
@@ -331,11 +333,11 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
         {/* Live Voice Launch Button & Latency */}
         <div className="flex flex-wrap items-center gap-3">
           <button
-            onClick={() => setShowLiveVoiceModal(true)}
+            onClick={() => (onOpenLiveVoice ? onOpenLiveVoice() : setShowLiveVoiceModal(true))}
             className="px-4 py-2 bg-gradient-to-r from-cyan-600 to-emerald-600 hover:from-cyan-500 hover:to-emerald-500 text-slate-950 font-hud text-xs uppercase font-extrabold rounded-lg shadow-lg shadow-cyan-500/20 transition-all flex items-center gap-2"
           >
             <Radio className="w-4 h-4 animate-pulse" />
-            <span>Launch Live Voice (gemini-3.8-live)</span>
+            <span>Launch Live Voice</span>
           </button>
 
           <div className="flex items-center gap-2 text-xs font-mono-tech">
@@ -363,7 +365,7 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
           }`}
         >
           <Sparkles className="w-4 h-4" />
-          <span>Grounded Multi-Turn Chat</span>
+          <span>Research & Multi-Turn Chat</span>
         </button>
 
         <button
@@ -375,7 +377,7 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
           }`}
         >
           <FileAudio className="w-4 h-4" />
-          <span>Gemini 3.5 Transcribe Studio</span>
+          <span>Voice Transcription Studio</span>
         </button>
 
         <button
@@ -387,7 +389,7 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
           }`}
         >
           <Layers className="w-4 h-4" />
-          <span>Model Architecture & Grounding Specs</span>
+          <span>System Capabilities & Specs</span>
         </button>
       </div>
 
@@ -480,7 +482,7 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
                       ) : (
                         <span className="text-emerald-400 flex items-center gap-1">
                           <Cpu className="w-3 h-3" />
-                          AIGPT ({msg.modelUsed || 'gemini-4-hydrogen'})
+                          VAYONEX NEURAL CORE
                         </span>
                       )}
                     </span>
@@ -490,13 +492,13 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
                       {msg.groundingType === 'search' && (
                         <span className="px-2 py-0.5 rounded bg-blue-950 text-blue-300 border border-blue-500/40 flex items-center gap-1 font-semibold">
                           <Search className="w-2.5 h-2.5" />
-                          GOOGLE SEARCH GROUNDED
+                          WEB VERIFIED
                         </span>
                       )}
                       {msg.groundingType === 'maps' && (
                         <span className="px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-500/40 flex items-center gap-1 font-semibold">
                           <MapPin className="w-2.5 h-2.5" />
-                          GOOGLE MAPS GROUNDED
+                          LOCATION VERIFIED
                         </span>
                       )}
 
@@ -560,12 +562,12 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
                 <div className="w-4 h-4 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin" />
                 <span className="animate-pulse">
                   {selectedMode === 'search'
-                    ? 'Executing Google Search grounding...'
+                    ? 'Researching live web sources...'
                     : selectedMode === 'maps'
-                    ? 'Querying Google Maps spatial database...'
+                    ? 'Querying spatial location database...'
                     : selectedMode === 'complex'
-                    ? 'Reasoning with Gemini 4 Argon...'
-                    : 'Querying neural core...'}
+                    ? 'Running deep neural analysis...'
+                    : 'Querying Vayonex neural core...'}
                 </span>
               </div>
             )}
@@ -576,7 +578,7 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
           <form onSubmit={handleSendMessage} className="flex gap-2">
             <input
               type="text"
-              placeholder="Ask anything (e.g. 'Best Italian food nearby', 'Latest world news', 'Explain quantum computing in Hinglish')..."
+              placeholder="Ask anything (e.g., 'Best Italian food nearby', 'Latest world news', 'Explain quantum computing')..."
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
               disabled={isLoading}
@@ -626,16 +628,16 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
               </div>
               <div>
                 <h3 className="font-hud text-lg text-slate-100 font-bold uppercase tracking-wider">
-                  Gemini 3.5 Transcribe Studio
+                  Vayonex Voice Transcription Studio
                 </h3>
                 <p className="text-xs text-slate-400 font-mono-tech">
-                  High-precision audio speech-to-text model supporting fluid Hinglish, Hindi, and English accents.
+                  High-precision speech-to-text engine supporting English, Hindi, and global languages.
                 </p>
               </div>
             </div>
 
             <span className="px-2.5 py-1 rounded bg-emerald-950 text-emerald-400 border border-emerald-500/30 font-mono-tech text-xs">
-              MODEL: gemini-3.5-transcribe
+              ENGINE: NEURAL STT
             </span>
           </div>
 
@@ -667,13 +669,13 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
                 {isRecording
                   ? `RECORDING ACTIVE // 00:${recordingDuration < 10 ? '0' : ''}${recordingDuration}`
                   : isTranscribing
-                  ? 'TRANSCRIBING AUDIO VIA GEMINI 3.5...'
-                  : 'Click to start recording voice snippet'}
+                  ? 'TRANSCRIBING AUDIO VIA VAYONEX NEURAL STT...'
+                  : 'Click to start recording a voice snippet'}
               </div>
               <p className="text-xs text-slate-400 mt-1">
                 {isRecording
-                  ? 'Speak freely in Hinglish or English. Click button when finished.'
-                  : 'Capture conversations, meeting notes, or long commands.'}
+                  ? 'Speak clearly in any language. Click the button again when finished.'
+                  : 'Capture conversations, meeting notes, or detailed commands.'}
               </p>
             </div>
           </div>
@@ -693,7 +695,7 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
                   <CheckCircle className="w-4 h-4" />
                   Transcribed Text Output
                 </span>
-                <span className="text-slate-400">gemini-3.5-transcribe verified</span>
+                <span className="text-slate-400">Neural STT Verified</span>
               </div>
 
               <p className="text-sm text-slate-100 whitespace-pre-wrap leading-relaxed p-3 bg-slate-900 rounded-lg border border-slate-800">
@@ -721,7 +723,7 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
                   className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded text-xs flex items-center gap-1.5 transition-all"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  <span>Send to AIGPT Chat</span>
+                  <span>Send to Vayonex Chat</span>
                 </button>
               </div>
             </div>
@@ -729,7 +731,7 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
         </div>
       )}
 
-      {/* TAB 3: Model Architecture & Grounding Specs */}
+      {/* TAB 3: System Capabilities & Specs */}
       {activeSubTab === 'specs' && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="p-4 rounded-lg bg-slate-900/70 border border-cyan-500/20 space-y-2">
@@ -737,7 +739,7 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
               <Radio className="w-4 h-4" />
               <span>Real-Time Voice Stream</span>
             </div>
-            <div className="font-hud text-lg text-slate-100 font-bold">gemini-3.8-live</div>
+            <div className="font-hud text-lg text-slate-100 font-bold">Vayonex Live Voice</div>
             <p className="text-xs text-slate-400">
               Low-latency bi-directional voice streaming over WebSocket. Operates with 16kHz PCM audio capture and 24kHz audio synthesis.
             </p>
@@ -746,26 +748,26 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
           <div className="p-4 rounded-lg bg-slate-900/70 border border-blue-500/20 space-y-2">
             <div className="flex items-center gap-2 text-xs font-mono-tech text-blue-400 uppercase">
               <Search className="w-4 h-4" />
-              <span>Google Search Grounding</span>
+              <span>Live Web Research</span>
             </div>
             <div className="font-hud text-lg text-slate-100 font-bold">
-              gemini-3.8-flash + googleSearch
+              Vayonex Neural Core + Web Index
             </div>
             <p className="text-xs text-slate-400">
-              Connects to Google Search index in real-time. Grounding chunks extract web URLs, source citations, and current facts.
+              Connects to real-time web indexes to extract verified URLs, source citations, and up-to-date facts.
             </p>
           </div>
 
           <div className="p-4 rounded-lg bg-slate-900/70 border border-emerald-500/20 space-y-2">
             <div className="flex items-center gap-2 text-xs font-mono-tech text-emerald-400 uppercase">
               <MapPin className="w-4 h-4" />
-              <span>Google Maps Grounding</span>
+              <span>Spatial Location Grounding</span>
             </div>
             <div className="font-hud text-lg text-slate-100 font-bold">
-              gemini-3.8-flash + googleMaps
+              Vayonex Spatial Engine
             </div>
             <p className="text-xs text-slate-400">
-              Accesses real-time Google Maps places, reviews, directions, and locations with lat/lng geolocation retrieval.
+              Accesses live places, reviews, directions, and local venues with GPS coordinate retrieval.
             </p>
           </div>
 
@@ -774,9 +776,9 @@ export const GeminiHub: React.FC<GeminiHubProps> = ({
               <Cpu className="w-4 h-4" />
               <span>Complex STEM Reasoning</span>
             </div>
-            <div className="font-hud text-lg text-slate-100 font-bold">gemini-4-argon</div>
+            <div className="font-hud text-lg text-slate-100 font-bold">Vayonex Deep Reasoning</div>
             <p className="text-xs text-slate-400">
-              Advanced reasoning and STEM problem solving with high thinking levels.
+              Advanced multi-step reasoning, code engineering, and scientific problem solving.
             </p>
           </div>
         </div>

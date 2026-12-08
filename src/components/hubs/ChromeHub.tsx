@@ -12,9 +12,9 @@ export const ChromeHub: React.FC<ChromeHubProps> = ({ onVoiceCommandHint }) => {
   const [showSpecs, setShowSpecs] = useState(false);
 
   const bookmarks = [
-    { title: 'Google Cloud Platform', url: 'https://console.cloud.google.com', category: 'Infrastructure' },
-    { title: 'GitHub Stark Repos', url: 'https://github.com', category: 'Codebase' },
-    { title: 'Google AI Studio', url: 'https://aistudio.google.com', category: 'AI Models' },
+    { title: 'Cloud Infrastructure Console', url: 'https://console.cloud.google.com', category: 'Infrastructure' },
+    { title: 'GitHub Code Repositories', url: 'https://github.com', category: 'Codebase' },
+    { title: 'Neural Model Studio', url: 'https://aistudio.google.com', category: 'AI Models' },
     { title: 'arXiv Quantum Physics', url: 'https://arxiv.org', category: 'Research' },
     { title: 'NASA Jet Propulsion Lab', url: 'https://www.jpl.nasa.gov', category: 'Aerospace' },
     { title: 'Global Doppler Radar', url: 'https://weather.com', category: 'Atmosphere' },
@@ -32,7 +32,13 @@ export const ChromeHub: React.FC<ChromeHubProps> = ({ onVoiceCommandHint }) => {
         target = `https://www.google.com/search?q=${encodeURIComponent(target)}`;
       }
     }
-    window.open(target, '_blank');
+    const a = document.createElement('a');
+    a.href = target;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
   };
 
   return (
@@ -178,11 +184,11 @@ export const ChromeHub: React.FC<ChromeHubProps> = ({ onVoiceCommandHint }) => {
       {/* Voice Prompt Suggestions */}
       {onVoiceCommandHint && (
         <div className="p-3 bg-slate-950/60 rounded border border-cyan-500/15 flex items-center justify-between text-xs font-mono-tech text-slate-400">
-          <span className="text-cyan-400 uppercase">Jarvis Chrome Commands:</span>
+          <span className="text-cyan-400 uppercase">Vayonex Browser Commands:</span>
           <div className="flex flex-wrap gap-2">
             {[
-              'Jarvis, open Chrome to GitHub',
-              'Jarvis, open Google Cloud console',
+              'Vayonex, open GitHub in browser',
+              'Vayonex, open Cloud Infrastructure console',
             ].map((cmd, i) => (
               <button
                 key={i}

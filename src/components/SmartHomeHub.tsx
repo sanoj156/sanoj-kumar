@@ -522,13 +522,13 @@ export const SmartHomeHub: React.FC<SmartHomeHubProps> = ({
       {/* Voice Prompt Suggestions footer */}
       {onVoiceCommandHint && (
         <div className="p-3 bg-slate-950/60 rounded border border-cyan-500/15 flex items-center justify-between text-xs font-mono-tech text-slate-400">
-          <span className="text-cyan-400 uppercase">Jarvis Voice Commands:</span>
+          <span className="text-cyan-400 uppercase">Vayonex Voice Commands:</span>
           <div className="flex flex-wrap gap-2">
             {[
-              'Jarvis, activate House Party Protocol',
-              'Jarvis, turn off the lab lights',
-              'Jarvis, set temperature to 72 degrees',
-              'Jarvis, lock all perimeter doors',
+              'Vayonex, activate House Party Protocol',
+              'Vayonex, turn off the lab lights',
+              'Vayonex, set temperature to 72 degrees',
+              'Vayonex, lock all perimeter doors',
             ].map((cmd, i) => (
               <button
                 key={i}

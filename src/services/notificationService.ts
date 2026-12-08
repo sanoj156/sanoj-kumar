@@ -42,7 +42,7 @@ class NotificationService {
   ];
 
   private subscribers: NotificationSubscriber[] = [];
-  private isVoiceAlertsEnabled: boolean = true;
+  private isVoiceAlertsEnabled: boolean = false;
   private isConnectedToAllApps: boolean = true;
 
   constructor() {

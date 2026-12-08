@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, memo } from 'react';
 import {
   Send,
   Plus,
@@ -14,16 +14,25 @@ import {
   Square,
   ExternalLink,
   PanelLeft,
-  Zap,
   Sparkles,
   BookOpen,
   Code2,
   Search,
   PenLine,
+  Radio,
+  ShieldCheck,
+  Languages,
+  Zap,
 } from 'lucide-react';
 import { GroundingSource } from '../types';
 import { audioFx } from '../services/audioFx';
 import { voiceService } from '../services/voiceService';
+
+type ChatLanguageMode = 'auto' | 'english' | 'hinglish';
+
+interface AiChatHubProps {
+  onOpenLiveVoice?: () => void;
+}
 
 interface AiChatMessage {
   id: string;
@@ -33,6 +42,9 @@ interface AiChatMessage {
   sources?: GroundingSource[];
   searchQueries?: string[];
   groundingType?: 'search' | 'none';
+  deepResearched?: boolean;
+  liveFast?: boolean;
+  latencyMs?: number;
   isError?: boolean;
 }
 
@@ -48,33 +60,33 @@ const STORAGE_KEY = 'jarvis_ai_chat_sessions_v1';
 const STARTER_PROMPTS = [
   {
     icon: BookOpen,
-    title: 'Study & Exam Help',
-    subtitle: 'Simple Hinglish explanations',
-    prompt: 'Class 10 Science ka Electricity chapter simple Hinglish mein samjhao aur important formulas batao.',
+    title: 'Study & Exam Prep',
+    subtitle: 'Clear step-by-step explanations',
+    prompt: 'Explain Ohm\'s Law and key Electricity formulas with a quick practice example.',
   },
   {
     icon: Search,
-    title: 'Live Web Search',
-    subtitle: 'Latest news & real-time info',
-    prompt: 'Aaj ki top India tech aur science news kya hai?',
+    title: 'Live Web Research',
+    subtitle: 'Latest news and real-time facts',
+    prompt: 'What are the top technology and science headlines today?',
     requiresSearch: true,
   },
   {
     icon: Code2,
     title: 'Coding Assistant',
-    subtitle: 'Write, fix & explain code',
-    prompt: 'Python mein ek simple calculator program likho aur step-by-step explain karo.',
+    subtitle: 'Write, debug, and explain code',
+    prompt: 'Write a clean Python calculator script and explain how each function works.',
   },
   {
     icon: PenLine,
-    title: 'Writing & Ideas',
-    subtitle: 'Emails, scripts & brainstorming',
-    prompt: 'YouTube channel grow karne ke liye 5 practical content ideas batao.',
+    title: 'Writing & Strategy',
+    subtitle: 'Emails, scripts, and content ideas',
+    prompt: 'Give me 5 high-retention content ideas to grow a technology channel.',
   },
 ];
 
-// Safe Markdown renderer (no raw HTML injection)
-const FormattedMessage: React.FC<{ text: string }> = ({ text }) => {
+// Memoized safe Markdown renderer (prevents re-rendering older messages during streaming)
+const FormattedMessage = memo<{ text: string }>(({ text }) => {
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
 
   const handleCopyCode = (code: string, idx: number) => {
@@ -83,11 +95,9 @@ const FormattedMessage: React.FC<{ text: string }> = ({ text }) => {
     setTimeout(() => setCopiedIdx(null), 1800);
   };
 
-  // Split by fenced code blocks ```lang ... ```
   const blocks = text.split(/(```[\s\S]*?```)/g);
 
   const renderInline = (line: string, keyPrefix: string) => {
-    // Handle inline code `...` and bold **...**
     const tokens = line.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
     return tokens.map((token, idx) => {
       if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
@@ -159,7 +169,6 @@ const FormattedMessage: React.FC<{ text: string }> = ({ text }) => {
               const trimmed = line.trim();
               if (!trimmed) return <div key={lIdx} className="h-1" />;
 
-              // Headings
               if (trimmed.startsWith('### ')) {
                 return (
                   <h4 key={lIdx} className="text-base font-semibold text-cyan-200 pt-1">
@@ -175,7 +184,6 @@ const FormattedMessage: React.FC<{ text: string }> = ({ text }) => {
                 );
               }
 
-              // Bullet list
               if (/^[-*•]\s+/.test(trimmed)) {
                 return (
                   <div key={lIdx} className="flex items-start gap-2.5 pl-1">
@@ -187,7 +195,6 @@ const FormattedMessage: React.FC<{ text: string }> = ({ text }) => {
                 );
               }
 
-              // Numbered list
               const numMatch = trimmed.match(/^(\d+)\.\s+(.*)$/);
               if (numMatch) {
                 return (
@@ -213,7 +220,9 @@ const FormattedMessage: React.FC<{ text: string }> = ({ text }) => {
       })}
     </div>
   );
-};
+});
+
+FormattedMessage.displayName = 'FormattedMessage';
 
 function createEmptySession(): ChatSession {
   return {
@@ -239,7 +248,7 @@ function loadSavedSessions(): ChatSession[] {
   return [createEmptySession()];
 }
 
-export const AiChatHub: React.FC = () => {
+export const AiChatHub: React.FC<AiChatHubProps> = ({ onOpenLiveVoice }) => {
   const [sessions, setSessions] = useState<ChatSession[]>(() => loadSavedSessions());
   const [activeSessionId, setActiveSessionId] = useState<string>(() => {
     const initial = loadSavedSessions();
@@ -247,36 +256,61 @@ export const AiChatHub: React.FC = () => {
   });
   const [inputText, setInputText] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
+  const [streamingMsg, setStreamingMsg] = useState<{
+    sessionId: string;
+    msgId: string;
+    text: string;
+  } | null>(null);
   const [useSearch, setUseSearch] = useState(true);
-  const [speedMode, setSpeedMode] = useState<'balanced' | 'fast'>('balanced');
+  const [liveFastMode, setLiveFastMode] = useState(true);
+  const [liveWsConnected, setLiveWsConnected] = useState(false);
+  const [deepResearch, setDeepResearch] = useState(false);
+  const [languageMode, setLanguageMode] = useState<ChatLanguageMode>('auto');
   const [showSidebar, setShowSidebar] = useState(true);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
-  const [isDictating, setIsDictating] = useState(false);
 
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
-  const dictationRef = useRef<any>(null);
+  const sessionsRef = useRef<ChatSession[]>(sessions);
+  const isStreamingRef = useRef<boolean>(false);
+
+  // Persistent Live Neural WebSocket (text-only streaming in normal chat — completely silent)
+  const liveWsRef = useRef<WebSocket | null>(null);
+  const liveTurnHandlerRef = useRef<{
+    onTranscript: (delta: string) => void;
+    onComplete: () => void;
+    onError: (msg: string) => void;
+  } | null>(null);
+
+  sessionsRef.current = sessions;
 
   const activeSession =
     sessions.find((s) => s.id === activeSessionId) || sessions[0];
 
-  // Persist chat sessions
+  // Debounced localStorage persistence (NEVER runs during active token streaming -> eliminates lag/freeze)
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(sessions.slice(0, 30)));
-    } catch {
-      // ignore quota errors
-    }
-  }, [sessions]);
+    if (isStreaming) return;
+    const timer = window.setTimeout(() => {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(sessions.slice(0, 25)));
+      } catch {
+        // ignore quota errors
+      }
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [sessions, isStreaming]);
 
-  // Smooth internal scroll to bottom on new content
+  // Smooth throttled scroll to bottom on new messages or streamed chunks
   useEffect(() => {
-    if (messagesContainerRef.current) {
-      messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight;
-    }
-  }, [activeSession?.messages, isStreaming]);
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    const frameId = requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [activeSession?.messages.length, streamingMsg?.text]);
 
   // Auto-resize textarea
   useEffect(() => {
@@ -286,11 +320,91 @@ export const AiChatHub: React.FC = () => {
     el.style.height = Math.min(el.scrollHeight, 160) + 'px';
   }, [inputText]);
 
+  // Manage persistent Live Neural WebSocket when Live Fast Mode is enabled (text-only, silent in normal chat)
+  useEffect(() => {
+    if (!liveFastMode) {
+      if (liveWsRef.current) {
+        liveWsRef.current.close();
+        liveWsRef.current = null;
+      }
+      setLiveWsConnected(false);
+      return;
+    }
+
+    let cancelled = false;
+    let reconnectTimer: number | null = null;
+
+    const connectLive = () => {
+      if (cancelled) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/live?lang=${encodeURIComponent(languageMode)}&mode=chat`);
+      liveWsRef.current = ws;
+
+      ws.onopen = () => {
+        if (!cancelled) setLiveWsConnected(true);
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.ready && !cancelled) {
+            setLiveWsConnected(true);
+          }
+          if (msg.outputTranscript && liveTurnHandlerRef.current) {
+            liveTurnHandlerRef.current.onTranscript(msg.outputTranscript);
+          }
+          if (msg.turnComplete && liveTurnHandlerRef.current) {
+            liveTurnHandlerRef.current.onComplete();
+          }
+          if (msg.error && liveTurnHandlerRef.current) {
+            liveTurnHandlerRef.current.onError(msg.error);
+          }
+        } catch {
+          // ignore malformed WS frames
+        }
+      };
+
+      ws.onclose = () => {
+        if (cancelled) return;
+        setLiveWsConnected(false);
+        if (liveTurnHandlerRef.current) {
+          liveTurnHandlerRef.current.onError('Live connection reset');
+        }
+        reconnectTimer = window.setTimeout(connectLive, 2500);
+      };
+
+      ws.onerror = () => {
+        if (!cancelled) setLiveWsConnected(false);
+      };
+    };
+
+    connectLive();
+
+    return () => {
+      cancelled = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (liveWsRef.current) {
+        liveWsRef.current.close();
+        liveWsRef.current = null;
+      }
+      setLiveWsConnected(false);
+    };
+  }, [liveFastMode, languageMode]);
+
+  // Cleanup active streams on unmount
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
   const handleNewChat = () => {
     audioFx.playClick();
-    if (isStreaming) {
+    if (isStreamingRef.current) {
       abortControllerRef.current?.abort();
+      isStreamingRef.current = false;
       setIsStreaming(false);
+      setStreamingMsg(null);
     }
     const fresh = createEmptySession();
     setSessions((prev) => [fresh, ...prev]);
@@ -317,9 +431,11 @@ export const AiChatHub: React.FC = () => {
 
   const handleClearCurrentChat = () => {
     audioFx.playClick();
-    if (isStreaming) {
+    if (isStreamingRef.current) {
       abortControllerRef.current?.abort();
+      isStreamingRef.current = false;
       setIsStreaming(false);
+      setStreamingMsg(null);
     }
     setSessions((prev) =>
       prev.map((s) =>
@@ -333,74 +449,32 @@ export const AiChatHub: React.FC = () => {
   const handleStopGenerating = () => {
     audioFx.playClick();
     abortControllerRef.current?.abort();
-    setIsStreaming(false);
-  };
-
-  const handleToggleDictation = () => {
-    audioFx.playClick();
-    if (isDictating) {
-      try {
-        dictationRef.current?.stop();
-      } catch {}
-      setIsDictating(false);
-      return;
+    if (liveTurnHandlerRef.current) {
+      liveTurnHandlerRef.current.onComplete();
     }
-
-    const SpeechRecognitionAPI =
-      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SpeechRecognitionAPI) return;
-
-    const recognition = new SpeechRecognitionAPI();
-    recognition.lang = 'en-IN';
-    recognition.interimResults = true;
-    recognition.continuous = false;
-
-    recognition.onresult = (event: any) => {
-      let transcript = '';
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        transcript += event.results[i][0].transcript;
-      }
-      if (transcript.trim()) {
-        setInputText((prev) => {
-          const isFinal = event.results[event.results.length - 1].isFinal;
-          if (!isFinal) return prev;
-          return prev ? `${prev.trim()} ${transcript.trim()}` : transcript.trim();
-        });
-      }
-    };
-
-    recognition.onend = () => {
-      setIsDictating(false);
-    };
-
-    recognition.onerror = () => {
-      setIsDictating(false);
-    };
-
-    dictationRef.current = recognition;
-    setIsDictating(true);
-    recognition.start();
   };
 
   const sendMessage = async (promptOverride?: string, forceSearch?: boolean) => {
     const text = (promptOverride ?? inputText).trim();
-    if (!text || isStreaming) return;
+    if (!text || isStreamingRef.current) return;
 
     audioFx.playClick();
     setInputText('');
 
-    const sessionId = activeSession.id;
+    const currentSession =
+      sessionsRef.current.find((s) => s.id === activeSessionId) || sessionsRef.current[0];
+    const sessionId = currentSession.id;
     const effectiveSearch = forceSearch ?? useSearch;
     if (forceSearch) setUseSearch(true);
 
     const userMsg: AiChatMessage = {
-      id: 'usr_' + Date.now(),
+      id: 'usr_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
       role: 'user',
       text,
       timestamp: new Date().toISOString(),
     };
 
-    const assistantMsgId = 'ai_' + (Date.now() + 1);
+    const assistantMsgId = 'ai_' + (Date.now() + 1) + '_' + Math.random().toString(36).slice(2, 5);
     const placeholderAiMsg: AiChatMessage = {
       id: assistantMsgId,
       role: 'model',
@@ -410,9 +484,10 @@ export const AiChatHub: React.FC = () => {
       sources: [],
     };
 
-    const historyPayload = activeSession.messages
-      .filter((m) => !m.isError && m.text.trim().length > 0)
-      .slice(-20)
+    // Build clean history strictly from valid prior messages (ensures unlimited multi-question chats work reliably)
+    const historyPayload = currentSession.messages
+      .filter((m) => !m.isError && m.text.trim().length > 0 && m.text !== 'Response stopped.')
+      .slice(-16)
       .map((m) => ({ role: m.role, text: m.text }));
 
     setSessions((prev) =>
@@ -433,89 +508,145 @@ export const AiChatHub: React.FC = () => {
       })
     );
 
+    isStreamingRef.current = true;
     setIsStreaming(true);
+    setStreamingMsg({ sessionId, msgId: assistantMsgId, text: '' });
+
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    // Safety timeout so a slow network request can never permanently freeze multi-turn chat
+    const safetyTimeout = window.setTimeout(() => controller.abort(), 50000);
+
+    const requestStart = performance.now();
+    let firstTokenMs: number | null = null;
+    let accumulatedText = '';
+    let finalSources: GroundingSource[] = [];
+    let finalQueries: string[] = [];
+    let finalDeepResearched = Boolean(deepResearch);
+    let finalGroundingType: 'search' | 'none' = effectiveSearch ? 'search' : 'none';
+    let answeredViaLive = false;
+
+    let lastPaintTime = 0;
+    let pendingPaintTimer: number | null = null;
+
+    const scheduleStreamPaint = () => {
+      const now = performance.now();
+      if (now - lastPaintTime >= 40) {
+        lastPaintTime = now;
+        setStreamingMsg({ sessionId, msgId: assistantMsgId, text: accumulatedText });
+      } else if (pendingPaintTimer === null) {
+        pendingPaintTimer = window.setTimeout(() => {
+          pendingPaintTimer = null;
+          lastPaintTime = performance.now();
+          setStreamingMsg({ sessionId, msgId: assistantMsgId, text: accumulatedText });
+        }, 40);
+      }
+    };
 
     try {
-      const response = await fetch('/api/gemini/chat-stream', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: text,
-          history: historyPayload,
-          useSearch: effectiveSearch,
-          speedMode,
-        }),
-        signal: controller.signal,
-      });
+      // FAST PATH: Real-Time Live Neural WebSocket (instant low-latency silent text answers)
+      const ws = liveWsRef.current;
+      if (liveFastMode && !deepResearch && ws && ws.readyState === WebSocket.OPEN) {
+        const liveSucceeded = await new Promise<boolean>((resolve) => {
+          let settled = false;
+          const finish = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(liveTimeout);
+            liveTurnHandlerRef.current = null;
+            resolve(ok);
+          };
 
-      if (!response.ok || !response.body) {
-        throw new Error(`Server error (${response.status})`);
-      }
+          const liveTimeout = window.setTimeout(() => {
+            finish(accumulatedText.trim().length > 0);
+          }, 16000);
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let accumulatedText = '';
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const events = buffer.split('\n\n');
-        buffer = events.pop() || '';
-
-        for (const rawEvent of events) {
-          const dataLine = rawEvent
-            .split('\n')
-            .find((l) => l.startsWith('data: '));
-          if (!dataLine) continue;
+          liveTurnHandlerRef.current = {
+            onTranscript: (delta: string) => {
+              if (firstTokenMs === null) {
+                firstTokenMs = Math.max(40, Math.round(performance.now() - requestStart));
+              }
+              accumulatedText += delta;
+              scheduleStreamPaint();
+            },
+            onComplete: () => {
+              finish(accumulatedText.trim().length > 0);
+            },
+            onError: () => {
+              finish(accumulatedText.trim().length > 0);
+            },
+          };
 
           try {
-            const payload = JSON.parse(dataLine.slice(6));
-            if (payload.type === 'chunk' && payload.text) {
-              accumulatedText += payload.text;
-              const snapshot = accumulatedText;
-              setSessions((prev) =>
-                prev.map((s) =>
-                  s.id === sessionId
-                    ? {
-                        ...s,
-                        messages: s.messages.map((m) =>
-                          m.id === assistantMsgId ? { ...m, text: snapshot } : m
-                        ),
-                      }
-                    : s
-                )
-              );
-            } else if (payload.type === 'done') {
-              setSessions((prev) =>
-                prev.map((s) =>
-                  s.id === sessionId
-                    ? {
-                        ...s,
-                        messages: s.messages.map((m) =>
-                          m.id === assistantMsgId
-                            ? {
-                                ...m,
-                                sources: payload.sources || [],
-                                searchQueries: payload.searchQueries || [],
-                                groundingType: payload.groundingType || (effectiveSearch ? 'search' : 'none'),
-                              }
-                            : m
-                        ),
-                      }
-                    : s
-                )
-              );
-            } else if (payload.type === 'error') {
-              throw new Error(payload.error || 'AI response error');
-            }
-          } catch (parseErr: any) {
-            if (parseErr?.message && parseErr.message !== 'Unexpected end of JSON input') {
-              throw parseErr;
+            ws.send(JSON.stringify({ text }));
+          } catch {
+            finish(false);
+          }
+        });
+
+        if (liveSucceeded && accumulatedText.trim()) {
+          answeredViaLive = true;
+        }
+      }
+
+      // HTTP SSE STREAM PATH (Deep Research or automatic fallback if Live WS unavailable)
+      if (!answeredViaLive) {
+        const response = await fetch('/api/gemini/chat-stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: text,
+            history: historyPayload,
+            useSearch: effectiveSearch,
+            deepResearch,
+            languageMode,
+            speedMode: liveFastMode || !deepResearch ? 'fast' : 'balanced',
+          }),
+          signal: controller.signal,
+        });
+
+        if (!response.ok || !response.body) {
+          throw new Error(`Server error (${response.status})`);
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const events = buffer.split('\n\n');
+          buffer = events.pop() || '';
+
+          for (const rawEvent of events) {
+            const dataLine = rawEvent
+              .split('\n')
+              .find((l) => l.startsWith('data: '));
+            if (!dataLine) continue;
+
+            try {
+              const payload = JSON.parse(dataLine.slice(6));
+              if (payload.type === 'chunk' && payload.text) {
+                if (firstTokenMs === null) {
+                  firstTokenMs = Math.max(40, Math.round(performance.now() - requestStart));
+                }
+                accumulatedText += payload.text;
+                scheduleStreamPaint();
+              } else if (payload.type === 'done') {
+                finalSources = payload.sources || [];
+                finalQueries = payload.searchQueries || [];
+                finalDeepResearched = Boolean(payload.deepResearched ?? deepResearch);
+                finalGroundingType = payload.groundingType || (effectiveSearch ? 'search' : 'none');
+              } else if (payload.type === 'error') {
+                throw new Error(payload.error || 'AI response error');
+              }
+            } catch (parseErr: any) {
+              if (parseErr?.message && parseErr.message !== 'Unexpected end of JSON input') {
+                throw parseErr;
+              }
             }
           }
         }
@@ -524,8 +655,38 @@ export const AiChatHub: React.FC = () => {
       if (!accumulatedText.trim()) {
         throw new Error('No response received. Please try again.');
       }
-      audioFx.playAcknowledge();
+
+      const finalLatencyMs = firstTokenMs ?? Math.round(performance.now() - requestStart);
+
+      // Commit the finished message to session state ONCE (zero per-token array copying)
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === sessionId
+            ? {
+                ...s,
+                updatedAt: new Date().toISOString(),
+                messages: s.messages.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        text: accumulatedText.trim(),
+                        sources: finalSources,
+                        searchQueries: finalQueries,
+                        deepResearched: answeredViaLive ? false : finalDeepResearched,
+                        liveFast: answeredViaLive,
+                        latencyMs: finalLatencyMs,
+                        groundingType: answeredViaLive ? 'none' : finalGroundingType,
+                      }
+                    : m
+                ),
+              }
+            : s
+        )
+      );
+
+      // Normal text chat stays completely silent — voice replies happen in Live Voice mode.
     } catch (err: any) {
+      const partialText = accumulatedText.trim();
       if (err?.name === 'AbortError') {
         setSessions((prev) =>
           prev.map((s) =>
@@ -533,8 +694,8 @@ export const AiChatHub: React.FC = () => {
               ? {
                   ...s,
                   messages: s.messages.map((m) =>
-                    m.id === assistantMsgId && !m.text.trim()
-                      ? { ...m, text: 'Response stopped.' }
+                    m.id === assistantMsgId
+                      ? { ...m, text: partialText || 'Response stopped.' }
                       : m
                   ),
                 }
@@ -552,9 +713,9 @@ export const AiChatHub: React.FC = () => {
                       ? {
                           ...m,
                           text:
-                            m.text.trim() ||
-                            'Unable to reach the AI right now. Please try sending your message again.',
-                          isError: !m.text.trim(),
+                            partialText ||
+                            'Unable to complete your request right now. Please send your question again.',
+                          isError: !partialText,
                         }
                       : m
                   ),
@@ -564,8 +725,16 @@ export const AiChatHub: React.FC = () => {
         );
       }
     } finally {
+      window.clearTimeout(safetyTimeout);
+      if (pendingPaintTimer !== null) {
+        window.clearTimeout(pendingPaintTimer);
+      }
+      liveTurnHandlerRef.current = null;
+      isStreamingRef.current = false;
       setIsStreaming(false);
+      setStreamingMsg(null);
       abortControllerRef.current = null;
+      textareaRef.current?.focus();
     }
   };
 
@@ -663,7 +832,7 @@ export const AiChatHub: React.FC = () => {
                         {session.title}
                       </div>
                       <div className="text-[11px] text-slate-500 tabular-nums">
-                        {session.messages.length} msgs · {formatTime(session.updatedAt)}
+                        {session.messages.length} messages · {formatTime(session.updatedAt)}
                       </div>
                     </div>
                   </div>
@@ -700,53 +869,114 @@ export const AiChatHub: React.FC = () => {
             </button>
             <div className="min-w-0">
               <h2 className="text-sm font-semibold text-white truncate">
-                {activeSession.title === 'New Chat' ? 'AIGPT Live Google Chat' : activeSession.title}
+                {activeSession.title === 'New Chat' ? 'Vayonex Research & Chat Workspace' : activeSession.title}
               </h2>
-              <div className="text-xs text-slate-400 flex items-center gap-2">
-                <span>Auto Language (Hinglish, Hindi, English)</span>
+              <div className="text-xs text-slate-400 flex flex-wrap items-center gap-2">
+                <span>
+                  {languageMode === 'english'
+                    ? 'Language: English'
+                    : languageMode === 'hinglish'
+                    ? 'Language: Hinglish'
+                    : 'Language: Auto-Detect'}
+                </span>
                 <span aria-hidden="true">·</span>
-                <span className={useSearch ? 'text-blue-300 font-medium' : ''}>
-                  {useSearch ? 'Live Google Search Connected' : 'Direct AI Mode'}
+                <span className={liveFastMode ? 'text-cyan-300 font-medium' : deepResearch ? 'text-emerald-300 font-medium' : ''}>
+                  {liveFastMode
+                    ? liveWsConnected
+                      ? 'Live Neural Active (Instant)'
+                      : 'Connecting Live Neural...'
+                    : deepResearch
+                    ? 'Deep Research Active'
+                    : 'Fast Mode'}
                 </span>
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            {/* Speed Segmented Control */}
-            <div className="flex items-center p-0.5 rounded-lg bg-slate-900 border border-slate-800 text-xs">
-              <button
-                type="button"
-                onClick={() => {
-                  audioFx.playClick();
-                  setSpeedMode('balanced');
-                }}
-                className={`px-3 py-1.5 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                  speedMode === 'balanced'
-                    ? 'bg-cyan-500/20 text-cyan-200 font-medium'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Smart
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  audioFx.playClick();
-                  setSpeedMode('fast');
-                }}
-                className={`px-3 py-1.5 rounded-md transition-colors cursor-pointer whitespace-nowrap flex items-center gap-1 ${
-                  speedMode === 'fast'
-                    ? 'bg-cyan-500/20 text-cyan-200 font-medium'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Zap className="w-3 h-3" />
-                <span>Fast</span>
-              </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Language Mode Selector */}
+            <div className="flex items-center p-0.5 rounded-lg bg-slate-900 border border-slate-800 text-xs" title="Select response language">
+              <span className="px-2 text-slate-500 flex items-center">
+                <Languages className="w-3.5 h-3.5" />
+              </span>
+              {(
+                [
+                  { id: 'auto', label: 'Auto' },
+                  { id: 'english', label: 'English' },
+                  { id: 'hinglish', label: 'Hinglish' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    audioFx.playClick();
+                    setLanguageMode(opt.id);
+                    if (opt.id === 'english') {
+                      voiceService.setSpeechLang('en-US');
+                    } else if (opt.id === 'hinglish') {
+                      voiceService.setSpeechLang('en-IN');
+                    }
+                  }}
+                  className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                    languageMode === opt.id
+                      ? 'bg-cyan-500/20 text-cyan-200 font-medium'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
 
-            {/* Live Web Search Toggle */}
+            {/* Live Neural Instant Speed Toggle */}
+            <button
+              type="button"
+              onClick={() => {
+                audioFx.playClick();
+                setLiveFastMode((v) => {
+                  const next = !v;
+                  if (next) setDeepResearch(false);
+                  return next;
+                });
+              }}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+                liveFastMode
+                  ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/60'
+                  : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-700 hover:text-white'
+              }`}
+              title="Real-time Live Neural connection for ultra-fast answers"
+            >
+              <Zap className={`w-3.5 h-3.5 ${liveFastMode && liveWsConnected ? 'text-cyan-300 animate-pulse' : ''}`} />
+              <span>Live Fast: {liveFastMode ? 'ON' : 'OFF'}</span>
+            </button>
+
+            {/* Deep Research & Accuracy Toggle */}
+            <button
+              type="button"
+              onClick={() => {
+                audioFx.playClick();
+                setDeepResearch((v) => {
+                  const next = !v;
+                  if (next) {
+                    setUseSearch(true);
+                    setLiveFastMode(false);
+                  }
+                  return next;
+                });
+              }}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap ${
+                deepResearch
+                  ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50'
+                  : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-700 hover:text-white'
+              }`}
+              title="Perform thorough multi-step verification with clickable web sources"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>Deep Research: {deepResearch ? 'ON' : 'OFF'}</span>
+            </button>
+
+            {/* Live Web Research Toggle (hidden brand name) */}
             <button
               type="button"
               onClick={() => {
@@ -758,11 +988,27 @@ export const AiChatHub: React.FC = () => {
                   ? 'bg-blue-500/20 text-blue-200 border-blue-400/50'
                   : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-700 hover:text-white'
               }`}
-              title="Live Google Search runs automatically on every question"
+              title="Verify real-time information from live web sources"
             >
               <Globe className="w-3.5 h-3.5" />
-              <span>Live Google: {useSearch ? 'ON' : 'OFF'}</span>
+              <span>Web Research: {useSearch ? 'ON' : 'OFF'}</span>
             </button>
+
+            {/* Live Voice Assistant Launch */}
+            {onOpenLiveVoice && (
+              <button
+                type="button"
+                onClick={() => {
+                  audioFx.playClick();
+                  onOpenLiveVoice();
+                }}
+                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 text-slate-950 transition-colors cursor-pointer whitespace-nowrap shadow-[0_0_12px_rgba(6,182,212,0.3)]"
+                title="Start real-time Live Voice Assistant"
+              >
+                <Radio className="w-3.5 h-3.5" />
+                <span>Live Voice</span>
+              </button>
+            )}
 
             {/* Clear Chat */}
             {activeSession.messages.length > 0 && (
@@ -770,7 +1016,7 @@ export const AiChatHub: React.FC = () => {
                 type="button"
                 onClick={handleClearCurrentChat}
                 className="p-2 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 transition-colors cursor-pointer"
-                title="Clear messages"
+                title="Clear conversation"
               >
                 <Trash2 className="w-4 h-4" />
               </button>
@@ -790,10 +1036,10 @@ export const AiChatHub: React.FC = () => {
                   <Sparkles className="w-6 h-6" />
                 </div>
                 <h1 className="text-2xl font-semibold text-white tracking-tight">
-                  Namaste Sir, kya baat karni hai?
+                  How can I help you today?
                 </h1>
                 <p className="text-sm text-slate-400 max-w-md mx-auto leading-relaxed">
-                  Type anything in Hinglish, Hindi, or English. Ask questions, write code, study topics, or turn on Web Search for live answers.
+                  Ask unlimited follow-up questions in one conversation. Deep Research, live web verification, and multilingual replies are ready.
                 </p>
               </div>
 
@@ -823,8 +1069,13 @@ export const AiChatHub: React.FC = () => {
             <div className="max-w-3xl mx-auto space-y-6">
               {activeSession.messages.map((msg) => {
                 const isUser = msg.role === 'user';
-                const isEmptyStreaming =
-                  !isUser && isStreaming && msg.text.length === 0;
+                const isActiveStreamTarget =
+                  !isUser &&
+                  streamingMsg !== null &&
+                  streamingMsg.sessionId === activeSession.id &&
+                  streamingMsg.msgId === msg.id;
+                const displayText = isActiveStreamTarget ? streamingMsg.text : msg.text;
+                const isEmptyStreaming = isActiveStreamTarget && displayText.length === 0;
 
                 return (
                   <div
@@ -839,9 +1090,23 @@ export const AiChatHub: React.FC = () => {
                       }`}
                     >
                       <div className="flex items-center justify-between gap-4 text-xs text-slate-400">
-                        <span className="font-medium text-slate-300">
-                          {isUser ? 'You' : 'AIGPT'}
-                        </span>
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-slate-300">
+                            {isUser ? 'You' : 'Vayonex'}
+                          </span>
+                          {!isUser && msg.liveFast && displayText.trim().length > 0 && !isActiveStreamTarget && (
+                            <span className="inline-flex items-center gap-1 text-[11px] text-cyan-300">
+                              <Zap className="w-3 h-3" />
+                              <span>Live Neural{msg.latencyMs ? ` · ${msg.latencyMs}ms` : ''}</span>
+                            </span>
+                          )}
+                          {!isUser && msg.deepResearched && displayText.trim().length > 0 && !isActiveStreamTarget && (
+                            <span className="inline-flex items-center gap-1 text-[11px] text-emerald-300">
+                              <ShieldCheck className="w-3 h-3" />
+                              <span>Deep Researched</span>
+                            </span>
+                          )}
+                        </div>
                         <span className="tabular-nums text-[11px] text-slate-500">
                           {formatTime(msg.timestamp)}
                         </span>
@@ -852,29 +1117,36 @@ export const AiChatHub: React.FC = () => {
                           <span className="w-2 h-2 rounded-full bg-cyan-400 animate-bounce" />
                           <span className="w-2 h-2 rounded-full bg-cyan-400 animate-bounce [animation-delay:120ms]" />
                           <span className="w-2 h-2 rounded-full bg-cyan-400 animate-bounce [animation-delay:240ms]" />
-                          <span className="text-xs text-blue-300 ml-1">
-                            {useSearch ? 'Live Google par search kar raha hai...' : 'Thinking...'}
+                          <span className="text-xs text-cyan-300 ml-1">
+                            {liveFastMode
+                              ? 'Live Neural answering in real time...'
+                              : deepResearch
+                              ? 'Researching and verifying live sources...'
+                              : useSearch
+                              ? 'Searching live sources...'
+                              : 'Answering...'}
                           </span>
                         </div>
                       ) : isUser ? (
                         <p className="text-[15px] leading-relaxed whitespace-pre-wrap text-slate-100">
-                          {msg.text}
+                          {displayText}
                         </p>
                       ) : (
                         <div className={msg.isError ? 'text-rose-300 text-sm' : ''}>
-                          <FormattedMessage text={msg.text} />
+                          <FormattedMessage text={displayText} />
                         </div>
                       )}
 
-                      {/* Live Google Search Queries & Sources */}
+                      {/* Verified Web Sources (Neutral labels — no Google branding) */}
                       {!isUser &&
+                        !isActiveStreamTarget &&
                         ((msg.sources && msg.sources.length > 0) ||
                           (msg.searchQueries && msg.searchQueries.length > 0)) && (
                           <div className="pt-3 mt-2 border-t border-slate-800/80 space-y-2">
                             {msg.searchQueries && msg.searchQueries.length > 0 && (
                               <div className="text-xs text-blue-300/90 flex flex-wrap items-center gap-1.5">
                                 <Search className="w-3.5 h-3.5 shrink-0" />
-                                <span>Searched Google: {msg.searchQueries.join(' · ')}</span>
+                                <span>Researched: {msg.searchQueries.join(' · ')}</span>
                               </div>
                             )}
                             {msg.sources && msg.sources.length > 0 && (
@@ -888,7 +1160,7 @@ export const AiChatHub: React.FC = () => {
                                     className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-800/90 hover:bg-slate-700 text-xs text-cyan-300 hover:text-cyan-200 border border-slate-700/80 transition-colors"
                                   >
                                     <span className="truncate max-w-[200px]">
-                                      {src.title || 'Google Source'}
+                                      {src.title || 'Web Source'}
                                     </span>
                                     <ExternalLink className="w-3 h-3 shrink-0" />
                                   </a>
@@ -899,7 +1171,7 @@ export const AiChatHub: React.FC = () => {
                         )}
 
                       {/* Action Footer for AI Messages */}
-                      {!isUser && msg.text.trim().length > 0 && !isEmptyStreaming && (
+                      {!isUser && displayText.trim().length > 0 && !isActiveStreamTarget && (
                         <div className="flex items-center gap-3 pt-2 border-t border-slate-800/60 text-xs text-slate-400">
                           <button
                             type="button"
@@ -950,23 +1222,20 @@ export const AiChatHub: React.FC = () => {
         <div className="p-4 border-t border-slate-800/90 bg-[#080e1d]">
           <div className="max-w-3xl mx-auto">
             <div className="flex items-end gap-2 p-2 rounded-xl bg-slate-950 border border-slate-700/90 focus-within:border-cyan-400/80 transition-colors">
-              <button
-                type="button"
-                onClick={handleToggleDictation}
-                disabled={isStreaming}
-                className={`p-2.5 rounded-lg transition-colors cursor-pointer shrink-0 ${
-                  isDictating
-                    ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
-                    : 'text-slate-400 hover:text-cyan-300 hover:bg-slate-800/80'
-                }`}
-                title={isDictating ? 'Stop voice typing' : 'Voice type into chat'}
-              >
-                {isDictating ? (
-                  <MicOff className="w-4 h-4" />
-                ) : (
+              {onOpenLiveVoice && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    audioFx.playClick();
+                    onOpenLiveVoice();
+                  }}
+                  className="px-3 py-2.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-400/40 transition-colors cursor-pointer shrink-0 flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap"
+                  title="Open Live Voice Assistant to talk directly with Vayonex"
+                >
                   <Mic className="w-4 h-4" />
-                )}
-              </button>
+                  <span className="hidden sm:inline">Live Voice</span>
+                </button>
+              )}
 
               <textarea
                 ref={textareaRef}
@@ -974,8 +1243,11 @@ export const AiChatHub: React.FC = () => {
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
                 onKeyDown={handleKeyDown}
-                disabled={isStreaming}
-                placeholder="Ask AIGPT anything — every question searches Live Google..."
+                placeholder={
+                  languageMode === 'english'
+                    ? 'Ask Vayonex anything in English...'
+                    : 'Ask Vayonex anything — silent text chat (click Live Voice to talk)...'
+                }
                 className="flex-1 bg-transparent text-slate-100 placeholder-slate-500 text-sm py-2.5 px-1 resize-none focus:outline-none max-h-40 leading-relaxed"
               />
 
@@ -1002,9 +1274,7 @@ export const AiChatHub: React.FC = () => {
             </div>
             <div className="flex items-center justify-between mt-2 px-1 text-[11px] text-slate-500">
               <span>Press Enter to send · Shift + Enter for new line</span>
-              {isDictating && (
-                <span className="text-rose-400">Listening to your voice...</span>
-              )}
+              <span>Text chat is silent · Click Live Voice for voice assistant</span>
             </div>
           </div>
         </div>
